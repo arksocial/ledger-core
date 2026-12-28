@@ -143,6 +143,8 @@ The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1
 
 - `POST /commands` — publish a JSON `LedgerCommand`.
 - `GET /health`
+- `GET /metrics` — queue and DLQ message/consumer depths.
+- `POST /dlq/replay` — replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`.
 - `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
 - `GET /transactions/{id}`
 - `GET /fx-rates?base=USD&quote=IDR`
@@ -152,6 +154,15 @@ Example:
 ```bash
 curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8080/health
 ```
+
+Replay confirmed DLQ messages:
+
+```bash
+curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"confirm":true,"limit":100}' http://127.0.0.1:8080/dlq/replay
+```
+
+Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages. Replay requests time out after 30 seconds. Replay is at-least-once; a failure after publish can produce a duplicate, so ledger commands must remain idempotent by their idempotency keys.
 
 ## Verification
 
@@ -182,4 +193,12 @@ With PostgreSQL running, execute the balance semantics integration test:
 cargo run --bin balance_e2e_test
 ```
 
-It verifies holds, available-balance enforcement, idempotent release, frozen/closed account rules, and batch enforcement. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.
+It verifies holds, available-balance enforcement, idempotent release, frozen/closed account rules, and batch enforcement.
+
+With RabbitMQ running, execute the observability integration test:
+
+```bash
+cargo run --bin observability_e2e_test
+```
+
+It verifies queue metrics, confirmed DLQ replay, and DLQ preservation after an unroutable replay using temporary queues. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.

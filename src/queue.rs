@@ -307,7 +307,7 @@ async fn nack_by_error(delivery: &Delivery, err: &LedgerError) -> Result<(), Led
     Ok(())
 }
 
-async fn setup_topology(channel: &Channel, config: &Config) -> Result<(), lapin::Error> {
+pub(crate) async fn setup_topology(channel: &Channel, config: &Config) -> Result<(), lapin::Error> {
     channel
         .exchange_declare(
             &config.exchange_name,

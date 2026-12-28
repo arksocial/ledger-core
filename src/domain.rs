@@ -14,6 +14,7 @@ pub enum LedgerCommand {
     PostFxTransaction(PostFxTransactionCmd),
     SetFxRate(SetFxRateCmd),
     RevalueFxTransaction(RevalueFxTransactionCmd),
+    ReverseTransaction(ReverseTransactionCmd),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +358,32 @@ impl RevalueFxTransactionCmd {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReverseTransactionCmd {
+    pub idempotency_key: String,
+    pub transaction_id: Uuid,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+impl ReverseTransactionCmd {
+    pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.idempotency_key.trim().is_empty() {
+            return Err(LedgerError::Validation(
+                "idempotency_key must not be empty".into(),
+            ));
+        }
+        if self.transaction_id.is_nil() {
+            return Err(LedgerError::Validation(
+                "transaction_id must not be nil".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn parse_decimal_rate(value: &str) -> Result<(i128, u32), LedgerError> {
     let trimmed = value.trim();
     let mut parts = trimmed.split('.');
@@ -624,5 +651,22 @@ mod tests {
             effective_at: None,
         };
         assert!(cmd.validate().is_ok());
+    }
+
+    #[test]
+    fn reverse_transaction_validates_command() {
+        let cmd = ReverseTransactionCmd {
+            idempotency_key: "reversal-001".into(),
+            transaction_id: Uuid::now_v7(),
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        assert!(cmd.validate().is_ok());
+
+        let invalid = ReverseTransactionCmd {
+            idempotency_key: String::new(),
+            ..cmd
+        };
+        assert!(matches!(invalid.validate(), Err(LedgerError::Validation(_))));
     }
 }

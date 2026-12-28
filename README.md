@@ -93,6 +93,17 @@ Revalue an FX transaction:
 
 Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency.
 
+Reverse a transaction:
+```json
+{
+  "type": "reverse_transaction",
+  "idempotency_key": "reversal-0001",
+  "transaction_id": "<original-transaction-uuid>"
+}
+```
+
+Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing reversal.
+
 ## HTTP API
 
 The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1:8080` and must be a loopback address. All endpoints require `Authorization: Bearer <API_TOKEN>`.

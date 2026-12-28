@@ -178,6 +178,24 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                     Err(err) => nack_by_error(&delivery, &err).await?,
                 }
             }
+            LedgerCommand::ReverseTransaction(reverse_cmd) => {
+                if !tx_cmds.is_empty() {
+                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                }
+                match repo.reverse_transaction(&reverse_cmd).await {
+                    Ok(posted) => {
+                        info!(
+                            tx_id = %posted.transaction_id,
+                            original_transaction_id = %reverse_cmd.transaction_id,
+                            idempotency_key = %posted.idempotency_key,
+                            replayed = posted.replayed,
+                            "transaction reversal committed"
+                        );
+                        delivery.ack(BasicAckOptions::default()).await?;
+                    }
+                    Err(err) => nack_by_error(&delivery, &err).await?,
+                }
+            }
         }
     }
 

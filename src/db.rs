@@ -4,8 +4,9 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::domain::{
-    fx_revaluation_delta, CreateAccountCmd, EntryInput, PostFxTransactionCmd, PostTransactionCmd,
-    PostedTransaction, RevalueFxTransactionCmd, SetFxRateCmd,
+    fx_revaluation_delta, CreateAccountCmd, EntryInput, FxEntry, PostFxTransactionCmd,
+    PostTransactionCmd, PostedTransaction, RevalueFxTransactionCmd, ReverseTransactionCmd,
+    SetFxRateCmd,
 };
 use crate::error::LedgerError;
 
@@ -568,6 +569,219 @@ impl LedgerRepository {
         };
 
         self.post_transaction(&correction).await
+    }
+
+    pub async fn reverse_transaction(
+        &self,
+        cmd: &ReverseTransactionCmd,
+    ) -> Result<PostedTransaction, LedgerError> {
+        cmd.validate()?;
+
+        let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT a.code, e.currency AS entry_currency, e.amount
+            FROM entries e
+            JOIN accounts a ON a.id = e.account_id
+            WHERE e.transaction_id = $1
+            ORDER BY e.id
+            "#,
+        )
+        .bind(cmd.transaction_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if rows.is_empty() {
+            return Err(LedgerError::Validation(
+                "transaction not found or has no entries".into(),
+            ));
+        }
+
+        let mut reversal_entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let account_code: String = row.get("code");
+            let currency: String = row.get("entry_currency");
+            let amount: i64 = row.get("amount");
+            reversal_entries.push(FxEntry {
+                account_code,
+                currency: currency.trim().to_ascii_uppercase(),
+                amount: amount.checked_neg().ok_or(LedgerError::Overflow)?,
+                is_clearing: false,
+            });
+        }
+
+        if let Some(row) = sqlx::query(
+            "SELECT id FROM transactions WHERE metadata->'reversal'->>'original_transaction_id' = $1",
+        )
+        .bind(cmd.transaction_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing_id: Uuid = row.get("id");
+            tx.commit().await?;
+            return Ok(PostedTransaction {
+                transaction_id: existing_id,
+                idempotency_key: cmd.idempotency_key.clone(),
+                entry_count: reversal_entries.len(),
+                replayed: true,
+            });
+        }
+
+        if let Some(row) = sqlx::query("SELECT id FROM transactions WHERE idempotency_key = $1")
+            .bind(&cmd.idempotency_key)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let existing_id: Uuid = row.get("id");
+            tx.commit().await?;
+            return Ok(PostedTransaction {
+                transaction_id: existing_id,
+                idempotency_key: cmd.idempotency_key.clone(),
+                entry_count: reversal_entries.len(),
+                replayed: true,
+            });
+        }
+
+        let mut net_deltas: BTreeMap<&str, (&str, i64)> = BTreeMap::new();
+        for entry in &reversal_entries {
+            let slot = net_deltas
+                .entry(entry.account_code.as_str())
+                .or_insert((entry.currency.as_str(), 0));
+            slot.1 = slot.1.checked_add(entry.amount).ok_or(LedgerError::Overflow)?;
+        }
+
+        let mut account_states: BTreeMap<String, (Uuid, i64, bool)> = BTreeMap::new();
+        for (code, (expected_currency, delta)) in &net_deltas {
+            let row = sqlx::query(
+                r#"
+                SELECT id, currency, balance, allow_negative
+                FROM accounts
+                WHERE code = $1
+                FOR UPDATE
+                "#,
+            )
+            .bind(*code)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
+
+            let id: Uuid = row.get("id");
+            let acct_currency: String = row.get("currency");
+            let balance: i64 = row.get("balance");
+            let allow_negative: bool = row.get("allow_negative");
+
+            if acct_currency.trim() != *expected_currency {
+                return Err(LedgerError::CurrencyMismatch {
+                    account_code: (*code).to_string(),
+                    expected: (*expected_currency).to_string(),
+                    actual: acct_currency.trim().to_string(),
+                });
+            }
+
+            let new_balance = balance.checked_add(*delta).ok_or(LedgerError::Overflow)?;
+            if !allow_negative && new_balance < 0 {
+                return Err(LedgerError::InsufficientFunds {
+                    account_code: (*code).to_string(),
+                    balance,
+                    delta: *delta,
+                });
+            }
+
+            account_states.insert((*code).to_string(), (id, balance, allow_negative));
+        }
+
+        let tx_id = Uuid::now_v7();
+        let mut metadata = if cmd.metadata.is_object() {
+            cmd.metadata.clone()
+        } else {
+            serde_json::json!({})
+        };
+        if let Some(obj) = metadata.as_object_mut() {
+            obj.insert(
+                "reversal".to_string(),
+                serde_json::json!({
+                    "original_transaction_id": cmd.transaction_id,
+                    "original_entry_count": reversal_entries.len(),
+                }),
+            );
+        }
+
+        let description = if cmd.description.is_empty() {
+            format!("Reversal of {}", cmd.transaction_id)
+        } else {
+            cmd.description.clone()
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO transactions (id, idempotency_key, description, metadata)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(tx_id)
+        .bind(&cmd.idempotency_key)
+        .bind(&description)
+        .bind(&metadata)
+        .execute(&mut *tx)
+        .await?;
+
+        for entry in &reversal_entries {
+            let (account_id, running_balance, allow_negative) = account_states
+                .get_mut(&entry.account_code)
+                .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
+
+            let next_balance = running_balance
+                .checked_add(entry.amount)
+                .ok_or(LedgerError::Overflow)?;
+
+            if !*allow_negative && next_balance < 0 {
+                return Err(LedgerError::InsufficientFunds {
+                    account_code: entry.account_code.clone(),
+                    balance: *running_balance,
+                    delta: entry.amount,
+                });
+            }
+
+            *running_balance = next_balance;
+
+            sqlx::query(
+                r#"
+                INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after)
+                VALUES ($1, $2, $3, $4, $5)
+                "#,
+            )
+            .bind(tx_id)
+            .bind(*account_id)
+            .bind(&entry.currency)
+            .bind(entry.amount)
+            .bind(next_balance)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for (account_id, final_balance, _) in account_states.values() {
+            sqlx::query(
+                r#"
+                UPDATE accounts
+                SET balance = $1, version = version + 1
+                WHERE id = $2
+                "#,
+            )
+            .bind(final_balance)
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(PostedTransaction {
+            transaction_id: tx_id,
+            idempotency_key: cmd.idempotency_key.clone(),
+            entry_count: reversal_entries.len(),
+            replayed: false,
+        })
     }
 
     /// Processes a batch of single-currency transactions in **one** Postgres

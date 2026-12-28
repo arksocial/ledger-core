@@ -61,6 +61,10 @@ Stores a time-stamped exchange rate in `fx_rates` with base currency, quote curr
 
 Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency.
 
+### `reverse_transaction`
+
+Reverses any existing transaction by posting an atomic correction that negates the original entries. The correction metadata links to the original transaction, and attempting to reverse the same transaction again returns the existing reversal.
+
 ## Database Model
 
 The schema has four main tables:
@@ -109,7 +113,7 @@ Important variables:
 - `src/api.rs` — authenticated loopback-only HTTP command and query API
 - `src/config.rs` — environment configuration
 - `src/domain.rs` — command types, validation, FX expansion, and unit tests
-- `src/db.rs` — PostgreSQL repository, single transactions, FX transactions, and batch processing
+- `src/db.rs` — PostgreSQL repository, single transactions, FX transactions, reversals, and batch processing
 - `src/queue.rs` — RabbitMQ topology and single-writer consumer loop
 - `src/error.rs` — ledger errors and permanent/transient classification
 - `migrations/` — initial schema, cross-currency extension, and FX rate management

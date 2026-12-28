@@ -182,4 +182,4 @@ With PostgreSQL running, execute the balance semantics integration test:
 cargo run --bin balance_e2e_test
 ```
 
-It verifies holds, available-balance enforcement, idempotent release, frozen/closed account rules, and batch enforcement. GitHub Actions runs `cargo check`, `cargo test`, and `cargo clippy` on pushes and pull requests.
+It verifies holds, available-balance enforcement, idempotent release, frozen/closed account rules, and batch enforcement. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.

@@ -75,7 +75,7 @@ The schema has five main tables:
 - `fx_rates`: time-stamped exchange rates by base/quote currency, source, and effective time.
 - `transaction_reversals`: one-to-one mapping between an original transaction and its reversal, enforced by a primary-key constraint.
 
-A deferred database trigger also requires every transaction to have entries and each transaction/currency group to sum to zero.
+Deferred database triggers also require every transaction to have entries and each transaction/currency group to sum to zero, including direct entry inserts in later transactions.
 
 Important invariants:
 

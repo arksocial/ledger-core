@@ -36,4 +36,4 @@ Address the PR #6 review findings before refreshing the branch from the latest m
 
 ## Final response summary
 
-The PR #6 review findings are addressed locally and verified. The fixes are ready to commit, refresh from main, and push to the existing PR.
+The PR #6 review findings are addressed in commit `6e91bdd` and verified. Fetched main `e730057f5f2fe388f6ea91dff45b65cd2bf59f75` was already contained in the branch, so no merge was needed. Pushed the fixes to draft PR #6 at https://github.com/arksocial/ledger-core/pull/6; GitHub reports it as mergeable.

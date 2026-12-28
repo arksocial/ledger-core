@@ -15,6 +15,9 @@ pub enum LedgerCommand {
     SetFxRate(SetFxRateCmd),
     RevalueFxTransaction(RevalueFxTransactionCmd),
     ReverseTransaction(ReverseTransactionCmd),
+    HoldFunds(HoldFundsCmd),
+    ReleaseHold(ReleaseHoldCmd),
+    SetAccountStatus(SetAccountStatusCmd),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +54,9 @@ pub struct Account {
     pub code: String,
     pub currency: String,
     pub balance: i64,
+    pub held_balance: i64,
+    pub available_balance: i64,
+    pub status: String,
     pub allow_negative: bool,
     pub version: i64,
     pub created_at: DateTime<Utc>,
@@ -372,6 +378,70 @@ impl ReverseTransactionCmd {
         if self.transaction_id.is_nil() {
             return Err(LedgerError::Validation(
                 "transaction_id must not be nil".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoldFundsCmd {
+    pub idempotency_key: String,
+    pub account_code: String,
+    pub amount: i64,
+}
+
+impl HoldFundsCmd {
+    pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.idempotency_key.trim().is_empty() {
+            return Err(LedgerError::Validation(
+                "idempotency_key must not be empty".into(),
+            ));
+        }
+        if self.account_code.trim().is_empty() {
+            return Err(LedgerError::Validation(
+                "account_code must not be empty".into(),
+            ));
+        }
+        if self.amount <= 0 {
+            return Err(LedgerError::Validation(
+                "hold amount must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseHoldCmd {
+    pub hold_id: Uuid,
+}
+
+impl ReleaseHoldCmd {
+    pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.hold_id.is_nil() {
+            return Err(LedgerError::Validation("hold_id must not be nil".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetAccountStatusCmd {
+    pub account_code: String,
+    pub status: String,
+}
+
+impl SetAccountStatusCmd {
+    pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.account_code.trim().is_empty() {
+            return Err(LedgerError::Validation(
+                "account_code must not be empty".into(),
+            ));
+        }
+        if !matches!(self.status.as_str(), "active" | "frozen" | "closed") {
+            return Err(LedgerError::Validation(
+                "status must be active, frozen, or closed".into(),
             ));
         }
         Ok(())

@@ -269,7 +269,7 @@ async fn route(
             let code = &path["/accounts/".len()..];
             let row = sqlx::query(
                 r#"
-                SELECT id, code, currency, balance, allow_negative, version, created_at
+                SELECT id, code, currency, balance, held_balance, status, allow_negative, version, created_at
                 FROM accounts
                 WHERE code = $1
                 "#,
@@ -283,6 +283,9 @@ async fn route(
                     let code: String = row.get("code");
                     let currency: String = row.get("currency");
                     let balance: i64 = row.get("balance");
+                    let held_balance: i64 = row.get("held_balance");
+                    let available_balance = balance - held_balance;
+                    let status: String = row.get("status");
                     let allow_negative: bool = row.get("allow_negative");
                     let version: i64 = row.get("version");
                     let created_at: DateTime<Utc> = row.get("created_at");
@@ -293,6 +296,9 @@ async fn route(
                             "code": code,
                             "currency": currency,
                             "balance": balance,
+                            "held_balance": held_balance,
+                            "available_balance": available_balance,
+                            "status": status,
                             "allow_negative": allow_negative,
                             "version": version,
                             "created_at": created_at,

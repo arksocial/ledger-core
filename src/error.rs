@@ -8,6 +8,12 @@ pub enum LedgerError {
     #[error("account not found: {0}")]
     AccountNotFound(String),
 
+    #[error("account is frozen: {0}")]
+    AccountFrozen(String),
+
+    #[error("account is closed: {0}")]
+    AccountClosed(String),
+
     #[error("insufficient funds for account {account_code}: balance={balance}, delta={delta}")]
     InsufficientFunds {
         account_code: String,
@@ -49,6 +55,8 @@ impl LedgerError {
             self,
             Self::Validation(_)
                 | Self::AccountNotFound(_)
+                | Self::AccountFrozen(_)
+                | Self::AccountClosed(_)
                 | Self::InsufficientFunds { .. }
                 | Self::CurrencyMismatch { .. }
                 | Self::Overflow

@@ -93,6 +93,14 @@ Important invariants:
 - Invalid JSON messages are sent to the DLQ.
 - In batch mode, invalid commands are isolated to their own result without rolling back valid commands.
 
+## Observability and DLQ administration
+
+- `GET /metrics` returns queue and DLQ message/consumer depths as JSON.
+- `POST /dlq/replay` requires `{"confirm":true}` and optionally accepts `limit` (maximum 100 messages per request).
+- Replay uses a separate admin channel with broker-confirmed publishes before acknowledging DLQ messages.
+- Replay is at-least-once; commands must remain idempotent if a failure occurs after publish.
+- All API endpoints remain authenticated and loopback-only.
+
 ## Configuration
 
 Configuration is environment-driven. See `.env.example` and `src/config.rs` for defaults.
@@ -113,7 +121,8 @@ Important variables:
 ## Project Structure
 
 - `src/main.rs` — application startup, migrations, API startup, and shutdown
-- `src/api.rs` — authenticated loopback-only HTTP command and query API
+- `src/api.rs` — authenticated loopback-only HTTP command, query, metrics, and DLQ administration API
+- `src/admin.rs` — queue metrics and confirmed DLQ replay
 - `src/config.rs` — environment configuration
 - `src/domain.rs` — command types, validation, FX expansion, and unit tests
 - `src/db.rs` — PostgreSQL repository, single transactions, FX transactions, reversals, and batch processing
@@ -131,6 +140,7 @@ Important variables:
 - `bench_e2e_rmq` — publishes mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
+- `observability_e2e_test` — verifies queue metrics and confirmed DLQ replay using temporary RabbitMQ queues.
 
 The benchmark audit checks look for unbalanced transactions, balance drift, trial-balance errors, and invalid overdrafts.
 

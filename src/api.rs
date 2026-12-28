@@ -2,12 +2,16 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use chrono::{DateTime, Utc};
-use lapin::{options::BasicPublishOptions, BasicProperties, Channel};
+use lapin::{
+    options::{BasicPublishOptions, ConfirmSelectOptions},
+    BasicProperties, Channel,
+};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+use crate::admin;
 use crate::db::LedgerRepository;
 use crate::domain::LedgerCommand;
 
@@ -16,8 +20,10 @@ pub async fn run(
     token: String,
     repo: LedgerRepository,
     channel: Channel,
+    admin_channel: Channel,
     exchange: String,
     queue: String,
+    dlq: String,
 ) -> anyhow::Result<()> {
     let socket: SocketAddr = addr
         .parse()
@@ -25,6 +31,9 @@ pub async fn run(
     if !socket.ip().is_loopback() {
         return Err(anyhow::anyhow!("API_ADDR must be a loopback address"));
     }
+    admin_channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await?;
 
     let listener = TcpListener::bind(socket).await?;
     loop {
@@ -32,10 +41,22 @@ pub async fn run(
         let token = token.clone();
         let repo = repo.clone();
         let channel = channel.clone();
+        let admin_channel = admin_channel.clone();
         let exchange = exchange.clone();
         let queue = queue.clone();
+        let dlq = dlq.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_connection(stream, token, repo, channel, exchange, queue).await
+            if let Err(err) = handle_connection(
+                stream,
+                token,
+                repo,
+                channel,
+                admin_channel,
+                exchange,
+                queue,
+                dlq,
+            )
+            .await
             {
                 tracing::debug!(error = %err, "API connection ended with error");
             }
@@ -50,13 +71,21 @@ struct Request {
     body: Vec<u8>,
 }
 
+#[derive(serde::Deserialize)]
+struct ReplayRequest {
+    confirm: bool,
+    limit: Option<usize>,
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     token: String,
     repo: LedgerRepository,
     channel: Channel,
+    admin_channel: Channel,
     exchange: String,
     queue: String,
+    dlq: String,
 ) -> anyhow::Result<()> {
     let request = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -107,8 +136,10 @@ async fn handle_connection(
         &request.body,
         &repo,
         &channel,
+        &admin_channel,
         &exchange,
         &queue,
+        &dlq,
     )
     .await
     {
@@ -204,8 +235,10 @@ async fn route(
     body: &[u8],
     repo: &LedgerRepository,
     channel: &Channel,
+    admin_channel: &Channel,
     exchange: &str,
     queue: &str,
+    dlq: &str,
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     match (method, path) {
         ("POST", "/commands") => {
@@ -226,6 +259,39 @@ async fn route(
             Ok((202, serde_json::json!({ "status": "accepted" })))
         }
         ("GET", "/health") => Ok((200, serde_json::json!({ "status": "ok" }))),
+        ("GET", "/metrics") => {
+            let metrics = admin::metrics(admin_channel, queue, dlq).await?;
+            Ok((200, serde_json::to_value(metrics)?))
+        }
+        ("POST", "/dlq/replay") => {
+            let request: ReplayRequest = match serde_json::from_slice(body) {
+                Ok(request) => request,
+                Err(_) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "invalid replay request" }),
+                    ))
+                }
+            };
+            if !request.confirm {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "replay confirmation is required" }),
+                ));
+            }
+            let limit = request.limit.unwrap_or(100);
+            if limit == 0 {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "limit must be positive" }),
+                ));
+            }
+            let replayed = admin::replay_dlq(admin_channel, exchange, queue, dlq, limit).await?;
+            Ok((
+                200,
+                serde_json::json!({ "status": "replayed", "replayed": replayed }),
+            ))
+        }
         ("GET", "/fx-rates") => {
             let base = query_param(query, "base")
                 .ok_or_else(|| anyhow::anyhow!("missing base query parameter"))?

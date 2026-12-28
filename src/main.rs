@@ -1,3 +1,4 @@
+mod admin;
 mod api;
 mod config;
 mod db;
@@ -48,14 +49,25 @@ async fn main() -> anyhow::Result<()> {
         {
             Ok(connection) => {
                 let channel = connection.create_channel().await?;
+                let admin_channel = connection.create_channel().await?;
                 let api_repo = repo.clone();
                 let addr = config.api_addr.clone();
                 let exchange = config.exchange_name.clone();
                 let queue_name = config.queue_name.clone();
+                let dlq_name = config.dlq_name.clone();
                 tokio::spawn(async move {
                     let _connection = connection;
-                    if let Err(err) =
-                        api::run(&addr, token, api_repo, channel, exchange, queue_name).await
+                    if let Err(err) = api::run(
+                        &addr,
+                        token,
+                        api_repo,
+                        channel,
+                        admin_channel,
+                        exchange,
+                        queue_name,
+                        dlq_name,
+                    )
+                    .await
                     {
                         warn!(error = %err, "API server exited with error");
                     }

@@ -58,7 +58,30 @@ async fn handle_connection(
     exchange: String,
     queue: String,
 ) -> anyhow::Result<()> {
-    let request = read_request(&mut stream).await?;
+    let request = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        read_request(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(request)) => request,
+        Ok(Err(err)) => {
+            return write_response(
+                &mut stream,
+                400,
+                serde_json::json!({ "error": err.to_string() }),
+            )
+            .await;
+        }
+        Err(_) => {
+            return write_response(
+                &mut stream,
+                408,
+                serde_json::json!({ "error": "request timeout" }),
+            )
+            .await;
+        }
+    };
     let authorized = request
         .headers
         .get("authorization")
@@ -142,6 +165,10 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
         if let Some((name, value)) = line.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
+    }
+
+    if headers.contains_key("transfer-encoding") {
+        return Err(anyhow::anyhow!("transfer encoding is not supported"));
     }
 
     let content_length = headers
@@ -356,6 +383,7 @@ async fn write_response(
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        408 => "Request Timeout",
         _ => "Internal Server Error",
     };
     let headers = format!(

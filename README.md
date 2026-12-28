@@ -5,18 +5,19 @@ Minimalist double-entry ledger core engine using the **Single-Writer Principle**
 ## Architecture
 
 ```
-Producers -> RabbitMQ (ledger.commands, prefetch=1) -> Single-Writer Engine (Rust) -> PostgreSQL (4 tables)
+Producers -> RabbitMQ (ledger.commands, prefetch=1) -> Single-Writer Engine (Rust) -> PostgreSQL (5 tables)
                                                               |
                                                  permanent err -> ledger.commands.dlq
                                                  transient err -> nack + requeue
 ```
 
-## Core Schema (4 Tables)
+## Core Schema (5 Tables)
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)`.
 3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with `balance_after` snapshot.
 4. `fx_rates` — time-stamped exchange rates by base/quote currency, source, and effective time.
+5. `transaction_reversals` — one-to-one mapping between an original transaction and its reversal.
 
 ## Quick Start
 
@@ -134,3 +135,11 @@ cargo run --bin fx_e2e_test
 ```
 
 It publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction`, then verifies balances and idempotent replay.
+
+With PostgreSQL running, execute the reversal integration test:
+
+```bash
+cargo run --bin reversal_e2e_test
+```
+
+It verifies regular and FX reversals, balance restoration, and duplicate-reversal protection. GitHub Actions runs `cargo check`, `cargo test`, and `cargo clippy` on pushes and pull requests.

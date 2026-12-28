@@ -67,12 +67,15 @@ Reverses any existing transaction by posting an atomic correction that negates t
 
 ## Database Model
 
-The schema has four main tables:
+The schema has five main tables:
 
 - `accounts`: account identity, ISO currency, minor-unit balance, overdraft flag, and optimistic `version`.
 - `transactions`: immutable journal header with a unique `idempotency_key` and JSONB metadata.
 - `entries`: immutable double-entry legs with non-zero signed amounts, per-entry currency, and `balance_after` snapshots.
 - `fx_rates`: time-stamped exchange rates by base/quote currency, source, and effective time.
+- `transaction_reversals`: one-to-one mapping between an original transaction and its reversal, enforced by a primary-key constraint.
+
+A deferred database trigger also requires every transaction to have entries and each transaction/currency group to sum to zero.
 
 Important invariants:
 
@@ -116,10 +119,11 @@ Important variables:
 - `src/db.rs` — PostgreSQL repository, single transactions, FX transactions, reversals, and batch processing
 - `src/queue.rs` — RabbitMQ topology and single-writer consumer loop
 - `src/error.rs` — ledger errors and permanent/transient classification
-- `migrations/` — initial schema, cross-currency extension, and FX rate management
+- `migrations/` — initial schema, cross-currency extension, FX rate management, and ledger integrity constraints
 - `src/bin/` — benchmark binaries
 - `docker-compose.yml` — local PostgreSQL and RabbitMQ services
 - `Makefile` — common development commands
+- `.github/workflows/ci.yml` — compile, test, and clippy CI checks
 
 ## Benchmarks
 
@@ -127,6 +131,7 @@ Important variables:
 - `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
 - `bench_e2e_rmq` — publishes mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
+- `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 
 The benchmark audit checks look for unbalanced transactions, balance drift, trial-balance errors, and invalid overdrafts.
 

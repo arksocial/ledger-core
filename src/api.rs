@@ -1,0 +1,369 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use chrono::{DateTime, Utc};
+use lapin::{options::BasicPublishOptions, BasicProperties, Channel};
+use sqlx::Row;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+use crate::db::LedgerRepository;
+use crate::domain::LedgerCommand;
+
+pub async fn run(
+    addr: &str,
+    token: String,
+    repo: LedgerRepository,
+    channel: Channel,
+    exchange: String,
+    queue: String,
+) -> anyhow::Result<()> {
+    let socket: SocketAddr = addr
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid API_ADDR"))?;
+    if !socket.ip().is_loopback() {
+        return Err(anyhow::anyhow!("API_ADDR must be a loopback address"));
+    }
+
+    let listener = TcpListener::bind(socket).await?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let token = token.clone();
+        let repo = repo.clone();
+        let channel = channel.clone();
+        let exchange = exchange.clone();
+        let queue = queue.clone();
+        tokio::spawn(async move {
+            if let Err(err) = handle_connection(stream, token, repo, channel, exchange, queue).await
+            {
+                tracing::debug!(error = %err, "API connection ended with error");
+            }
+        });
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    token: String,
+    repo: LedgerRepository,
+    channel: Channel,
+    exchange: String,
+    queue: String,
+) -> anyhow::Result<()> {
+    let request = read_request(&mut stream).await?;
+    let authorized = request
+        .headers
+        .get("authorization")
+        .map(|value| token_matches(value, &token))
+        .unwrap_or(false);
+    if !authorized {
+        return write_response(
+            &mut stream,
+            401,
+            serde_json::json!({ "error": "unauthorized" }),
+        )
+        .await;
+    }
+
+    let (path, query) = request
+        .path
+        .split_once('?')
+        .unwrap_or((request.path.as_str(), ""));
+    match route(
+        &request.method,
+        path,
+        query,
+        &request.body,
+        &repo,
+        &channel,
+        &exchange,
+        &queue,
+    )
+    .await
+    {
+        Ok((status, body)) => write_response(&mut stream, status, body).await,
+        Err(err) => {
+            tracing::error!(error = %err, "API request failed");
+            write_response(
+                &mut stream,
+                500,
+                serde_json::json!({ "error": "internal error" }),
+            )
+            .await
+        }
+    }
+}
+
+async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(anyhow::anyhow!("connection closed before headers"));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = find_subslice(&buffer, b"\r\n\r\n") {
+            break position + 4;
+        }
+        if buffer.len() > 16 * 1024 {
+            return Err(anyhow::anyhow!("request headers too large"));
+        }
+    };
+
+    let header_text = std::str::from_utf8(&buffer[..header_end])?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing request line"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing method"))?
+        .to_string();
+    let path = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing path"))?
+        .to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 1024 * 1024 {
+        return Err(anyhow::anyhow!("request body too large"));
+    }
+
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(anyhow::anyhow!("connection closed during body"));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+
+    Ok(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+async fn route(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    repo: &LedgerRepository,
+    channel: &Channel,
+    exchange: &str,
+    queue: &str,
+) -> anyhow::Result<(u16, serde_json::Value)> {
+    match (method, path) {
+        ("POST", "/commands") => {
+            let command: LedgerCommand = match serde_json::from_slice(body) {
+                Ok(command) => command,
+                Err(_) => return Ok((400, serde_json::json!({ "error": "invalid JSON command" }))),
+            };
+            let payload = serde_json::to_vec(&command)?;
+            channel
+                .basic_publish(
+                    exchange,
+                    queue,
+                    BasicPublishOptions::default(),
+                    &payload,
+                    BasicProperties::default().with_delivery_mode(2),
+                )
+                .await?;
+            Ok((202, serde_json::json!({ "status": "accepted" })))
+        }
+        ("GET", "/health") => Ok((200, serde_json::json!({ "status": "ok" }))),
+        ("GET", "/fx-rates") => {
+            let base = query_param(query, "base")
+                .ok_or_else(|| anyhow::anyhow!("missing base query parameter"))?
+                .to_ascii_uppercase();
+            let quote = query_param(query, "quote")
+                .ok_or_else(|| anyhow::anyhow!("missing quote query parameter"))?
+                .to_ascii_uppercase();
+            let rows = sqlx::query(
+                r#"
+                SELECT base_currency, quote_currency, rate::text AS rate, source, effective_at
+                FROM fx_rates
+                WHERE base_currency = $1 AND quote_currency = $2
+                ORDER BY effective_at DESC
+                LIMIT 100
+                "#,
+            )
+            .bind(base)
+            .bind(quote)
+            .fetch_all(repo.pool())
+            .await?;
+            let rates: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    let base: String = row.get("base_currency");
+                    let quote: String = row.get("quote_currency");
+                    let rate: String = row.get("rate");
+                    let source: String = row.get("source");
+                    let effective_at: DateTime<Utc> = row.get("effective_at");
+                    serde_json::json!({
+                        "base_currency": base,
+                        "quote_currency": quote,
+                        "rate": rate,
+                        "source": source,
+                        "effective_at": effective_at,
+                    })
+                })
+                .collect();
+            Ok((200, serde_json::Value::Array(rates)))
+        }
+        ("GET", path) if path.starts_with("/accounts/") => {
+            let code = &path["/accounts/".len()..];
+            let row = sqlx::query(
+                r#"
+                SELECT id, code, currency, balance, allow_negative, version, created_at
+                FROM accounts
+                WHERE code = $1
+                "#,
+            )
+            .bind(code)
+            .fetch_optional(repo.pool())
+            .await?;
+            match row {
+                Some(row) => {
+                    let id: Uuid = row.get("id");
+                    let code: String = row.get("code");
+                    let currency: String = row.get("currency");
+                    let balance: i64 = row.get("balance");
+                    let allow_negative: bool = row.get("allow_negative");
+                    let version: i64 = row.get("version");
+                    let created_at: DateTime<Utc> = row.get("created_at");
+                    Ok((
+                        200,
+                        serde_json::json!({
+                            "id": id,
+                            "code": code,
+                            "currency": currency,
+                            "balance": balance,
+                            "allow_negative": allow_negative,
+                            "version": version,
+                            "created_at": created_at,
+                        }),
+                    ))
+                }
+                None => Ok((404, serde_json::json!({ "error": "account not found" }))),
+            }
+        }
+        ("GET", path) if path.starts_with("/transactions/") => {
+            let id = Uuid::parse_str(&path["/transactions/".len()..])
+                .map_err(|_| anyhow::anyhow!("invalid transaction id"))?;
+            let row = sqlx::query(
+                r#"
+                SELECT id, idempotency_key, description, metadata, created_at
+                FROM transactions
+                WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .fetch_optional(repo.pool())
+            .await?;
+            match row {
+                Some(row) => {
+                    let id: Uuid = row.get("id");
+                    let idempotency_key: String = row.get("idempotency_key");
+                    let description: String = row.get("description");
+                    let metadata: serde_json::Value = row.get("metadata");
+                    let created_at: DateTime<Utc> = row.get("created_at");
+                    Ok((
+                        200,
+                        serde_json::json!({
+                            "id": id,
+                            "idempotency_key": idempotency_key,
+                            "description": description,
+                            "metadata": metadata,
+                            "created_at": created_at,
+                        }),
+                    ))
+                }
+                None => Ok((404, serde_json::json!({ "error": "transaction not found" }))),
+            }
+        }
+        _ => Ok((404, serde_json::json!({ "error": "not found" }))),
+    }
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        if name == key {
+            Some(value)
+        } else {
+            None
+        }
+    })
+}
+
+fn token_matches(header: &str, token: &str) -> bool {
+    let expected = format!("Bearer {token}");
+    let left = header.as_bytes();
+    let right = expected.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: serde_json::Value,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_vec(&body)?;
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    let headers = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(headers.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.shutdown().await?;
+    Ok(())
+}

@@ -4,15 +4,60 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::domain::{
-    fx_revaluation_delta, CreateAccountCmd, EntryInput, FxEntry, PostFxTransactionCmd,
-    PostTransactionCmd, PostedTransaction, RevalueFxTransactionCmd, ReverseTransactionCmd,
-    SetFxRateCmd,
+    fx_revaluation_delta, CreateAccountCmd, EntryInput, FxEntry, HoldFundsCmd,
+    PostFxTransactionCmd, PostTransactionCmd, PostedTransaction, ReleaseHoldCmd,
+    RevalueFxTransactionCmd, ReverseTransactionCmd, SetAccountStatusCmd, SetFxRateCmd,
 };
 use crate::error::LedgerError;
 
 #[derive(Clone)]
 pub struct LedgerRepository {
     pool: PgPool,
+}
+
+#[derive(Clone)]
+struct AccountState {
+    id: Uuid,
+    currency: String,
+    balance: i64,
+    allow_negative: bool,
+    held_balance: i64,
+    status: String,
+    dirty_bumps: i64,
+}
+
+impl AccountState {
+    fn next_balance(
+        &self,
+        account_code: &str,
+        current_balance: i64,
+        delta: i64,
+    ) -> Result<i64, LedgerError> {
+        if self.status == "closed" {
+            return Err(LedgerError::AccountClosed(account_code.to_string()));
+        }
+        if self.status == "frozen" && delta < 0 {
+            return Err(LedgerError::AccountFrozen(account_code.to_string()));
+        }
+        let next = current_balance
+            .checked_add(delta)
+            .ok_or(LedgerError::Overflow)?;
+        if self.held_balance > 0 && next < self.held_balance {
+            return Err(LedgerError::InsufficientFunds {
+                account_code: account_code.to_string(),
+                balance: current_balance - self.held_balance,
+                delta,
+            });
+        }
+        if !self.allow_negative && next < 0 {
+            return Err(LedgerError::InsufficientFunds {
+                account_code: account_code.to_string(),
+                balance: current_balance,
+                delta,
+            });
+        }
+        Ok(next)
+    }
 }
 
 impl LedgerRepository {
@@ -76,6 +121,175 @@ impl LedgerRepository {
         Ok(row.get("id"))
     }
 
+    pub async fn hold_funds(&self, cmd: &HoldFundsCmd) -> Result<Uuid, LedgerError> {
+        cmd.validate()?;
+        let mut tx = self.pool.begin().await?;
+
+        if let Some(row) = sqlx::query("SELECT id FROM fund_holds WHERE idempotency_key = $1")
+            .bind(&cmd.idempotency_key)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let hold_id = row.get("id");
+            tx.commit().await?;
+            return Ok(hold_id);
+        }
+
+        let row = sqlx::query(
+            r#"
+            SELECT id, balance, held_balance, status
+            FROM accounts
+            WHERE code = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(&cmd.account_code)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| LedgerError::AccountNotFound(cmd.account_code.clone()))?;
+
+        let account_id: Uuid = row.get("id");
+        let balance: i64 = row.get("balance");
+        let held_balance: i64 = row.get("held_balance");
+        let status: String = row.get("status");
+        if status == "closed" {
+            return Err(LedgerError::AccountClosed(cmd.account_code.clone()));
+        }
+        if status != "active" {
+            return Err(LedgerError::AccountFrozen(cmd.account_code.clone()));
+        }
+
+        let available = balance
+            .checked_sub(held_balance)
+            .ok_or(LedgerError::Overflow)?;
+        if cmd.amount > available {
+            return Err(LedgerError::InsufficientFunds {
+                account_code: cmd.account_code.clone(),
+                balance: available,
+                delta: -cmd.amount,
+            });
+        }
+        let new_held = held_balance
+            .checked_add(cmd.amount)
+            .ok_or(LedgerError::Overflow)?;
+        let hold_id = Uuid::now_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO fund_holds (id, account_id, idempotency_key, amount)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(hold_id)
+        .bind(account_id)
+        .bind(&cmd.idempotency_key)
+        .bind(cmd.amount)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE accounts SET held_balance = $1, version = version + 1 WHERE id = $2")
+            .bind(new_held)
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(hold_id)
+    }
+
+    pub async fn release_hold(&self, cmd: &ReleaseHoldCmd) -> Result<(), LedgerError> {
+        cmd.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT account_id, amount, status FROM fund_holds WHERE id = $1 FOR UPDATE",
+        )
+        .bind(cmd.hold_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| LedgerError::Validation("hold not found".into()))?;
+
+        let account_id: Uuid = row.get("account_id");
+        let amount: i64 = row.get("amount");
+        let hold_status: String = row.get("status");
+        if hold_status == "released" {
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        let account = sqlx::query("SELECT held_balance FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| LedgerError::AccountNotFound(account_id.to_string()))?;
+        let held_balance: i64 = account.get("held_balance");
+        let new_held = held_balance
+            .checked_sub(amount)
+            .ok_or(LedgerError::Overflow)?;
+        if new_held < 0 {
+            return Err(LedgerError::Validation(
+                "hold amount exceeds held balance".into(),
+            ));
+        }
+
+        sqlx::query("UPDATE fund_holds SET status = 'released', released_at = NOW() WHERE id = $1")
+            .bind(cmd.hold_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE accounts SET held_balance = $1, version = version + 1 WHERE id = $2")
+            .bind(new_held)
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_account_status(&self, cmd: &SetAccountStatusCmd) -> Result<(), LedgerError> {
+        cmd.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT balance, held_balance, status FROM accounts WHERE code = $1 FOR UPDATE",
+        )
+        .bind(&cmd.account_code)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| LedgerError::AccountNotFound(cmd.account_code.clone()))?;
+
+        let balance: i64 = row.get("balance");
+        let held_balance: i64 = row.get("held_balance");
+        let current: String = row.get("status");
+        if current == cmd.status {
+            tx.commit().await?;
+            return Ok(());
+        }
+        if current == "closed" {
+            return Err(LedgerError::AccountClosed(cmd.account_code.clone()));
+        }
+        let valid_transition = matches!(
+            (current.as_str(), cmd.status.as_str()),
+            ("active", "frozen")
+                | ("frozen", "active")
+                | ("active", "closed")
+                | ("frozen", "closed")
+        );
+        if !valid_transition {
+            return Err(LedgerError::Validation(format!(
+                "invalid account status transition from {current} to {}",
+                cmd.status
+            )));
+        }
+        if cmd.status == "closed" && (balance != 0 || held_balance != 0) {
+            return Err(LedgerError::Validation(
+                "account must have zero balance and no holds before closing".into(),
+            ));
+        }
+
+        sqlx::query("UPDATE accounts SET status = $1, version = version + 1 WHERE code = $2")
+            .bind(&cmd.status)
+            .bind(&cmd.account_code)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Executes a double-entry transaction atomically.
     /// Even though the single-writer engine serializes commands, we still lock
     /// accounts in deterministic sorted order (`BTreeMap`) so any future
@@ -112,11 +326,11 @@ impl LedgerRepository {
             *acc = acc.checked_add(entry.amount).ok_or(LedgerError::Overflow)?;
         }
 
-        let mut account_states: BTreeMap<String, (Uuid, i64, bool)> = BTreeMap::new();
+        let mut account_states: BTreeMap<String, AccountState> = BTreeMap::new();
         for (code, delta) in &net_deltas {
             let row = sqlx::query(
                 r#"
-                SELECT id, currency, balance, allow_negative
+                SELECT id, currency, balance, allow_negative, held_balance, status
                 FROM accounts
                 WHERE code = $1
                 FOR UPDATE
@@ -131,6 +345,8 @@ impl LedgerRepository {
             let acct_currency: String = row.get("currency");
             let balance: i64 = row.get("balance");
             let allow_negative: bool = row.get("allow_negative");
+            let held_balance: i64 = row.get("held_balance");
+            let status: String = row.get("status");
 
             if acct_currency.trim() != currency {
                 return Err(LedgerError::CurrencyMismatch {
@@ -140,16 +356,17 @@ impl LedgerRepository {
                 });
             }
 
-            let new_balance = balance.checked_add(*delta).ok_or(LedgerError::Overflow)?;
-            if !allow_negative && new_balance < 0 {
-                return Err(LedgerError::InsufficientFunds {
-                    account_code: (*code).to_string(),
-                    balance,
-                    delta: *delta,
-                });
-            }
-
-            account_states.insert((*code).to_string(), (id, balance, allow_negative));
+            let state = AccountState {
+                id,
+                currency: acct_currency.trim().to_string(),
+                balance,
+                allow_negative,
+                held_balance,
+                status,
+                dirty_bumps: 0,
+            };
+            state.next_balance(code, balance, *delta)?;
+            account_states.insert((*code).to_string(), state);
         }
 
         // 3. Insert immutable transaction header.
@@ -169,23 +386,12 @@ impl LedgerRepository {
 
         // 4. Insert immutable entry legs and track running balance_after.
         for entry in &cmd.entries {
-            let (account_id, running_balance, allow_negative) = account_states
+            let state = account_states
                 .get_mut(&entry.account_code)
                 .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
-
-            let next_balance = running_balance
-                .checked_add(entry.amount)
-                .ok_or(LedgerError::Overflow)?;
-
-            if !*allow_negative && next_balance < 0 {
-                return Err(LedgerError::InsufficientFunds {
-                    account_code: entry.account_code.clone(),
-                    balance: *running_balance,
-                    delta: entry.amount,
-                });
-            }
-
-            *running_balance = next_balance;
+            let next_balance =
+                state.next_balance(&entry.account_code, state.balance, entry.amount)?;
+            state.balance = next_balance;
 
             sqlx::query(
                 r#"
@@ -194,7 +400,7 @@ impl LedgerRepository {
                 "#,
             )
             .bind(tx_id)
-            .bind(*account_id)
+            .bind(state.id)
             .bind(&currency)
             .bind(entry.amount)
             .bind(next_balance)
@@ -203,7 +409,7 @@ impl LedgerRepository {
         }
 
         // 5. Persist final account balances and bump optimistic version.
-        for (account_id, final_balance, _) in account_states.values() {
+        for state in account_states.values() {
             sqlx::query(
                 r#"
                 UPDATE accounts
@@ -211,8 +417,8 @@ impl LedgerRepository {
                 WHERE id = $2
                 "#,
             )
-            .bind(*final_balance)
-            .bind(*account_id)
+            .bind(state.balance)
+            .bind(state.id)
             .execute(&mut *tx)
             .await?;
         }
@@ -288,11 +494,11 @@ impl LedgerRepository {
                 .ok_or(LedgerError::Overflow)?;
         }
 
-        let mut account_states: BTreeMap<String, (Uuid, i64, bool)> = BTreeMap::new();
+        let mut account_states: BTreeMap<String, AccountState> = BTreeMap::new();
         for (code, (expected_currency, delta)) in &net_deltas {
             let row = sqlx::query(
                 r#"
-                SELECT id, currency, balance, allow_negative
+                SELECT id, currency, balance, allow_negative, held_balance, status
                 FROM accounts
                 WHERE code = $1
                 FOR UPDATE
@@ -307,6 +513,8 @@ impl LedgerRepository {
             let acct_currency: String = row.get("currency");
             let balance: i64 = row.get("balance");
             let allow_negative: bool = row.get("allow_negative");
+            let held_balance: i64 = row.get("held_balance");
+            let status: String = row.get("status");
 
             if acct_currency.trim() != *expected_currency {
                 return Err(LedgerError::CurrencyMismatch {
@@ -316,16 +524,17 @@ impl LedgerRepository {
                 });
             }
 
-            let new_balance = balance.checked_add(*delta).ok_or(LedgerError::Overflow)?;
-            if !allow_negative && new_balance < 0 {
-                return Err(LedgerError::InsufficientFunds {
-                    account_code: (*code).to_string(),
-                    balance,
-                    delta: *delta,
-                });
-            }
-
-            account_states.insert((*code).to_string(), (id, balance, allow_negative));
+            let state = AccountState {
+                id,
+                currency: acct_currency.trim().to_string(),
+                balance,
+                allow_negative,
+                held_balance,
+                status,
+                dirty_bumps: 0,
+            };
+            state.next_balance(code, balance, *delta)?;
+            account_states.insert((*code).to_string(), state);
         }
 
         // 4. Insert immutable transaction header with FX rate audit metadata.
@@ -370,23 +579,12 @@ impl LedgerRepository {
 
         // 5. Insert immutable multi-currency entry legs.
         for entry in &fx_entries {
-            let (account_id, running_balance, allow_negative) = account_states
+            let state = account_states
                 .get_mut(&entry.account_code)
                 .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
-
-            let next_balance = running_balance
-                .checked_add(entry.amount)
-                .ok_or(LedgerError::Overflow)?;
-
-            if !*allow_negative && next_balance < 0 {
-                return Err(LedgerError::InsufficientFunds {
-                    account_code: entry.account_code.clone(),
-                    balance: *running_balance,
-                    delta: entry.amount,
-                });
-            }
-
-            *running_balance = next_balance;
+            let next_balance =
+                state.next_balance(&entry.account_code, state.balance, entry.amount)?;
+            state.balance = next_balance;
 
             sqlx::query(
                 r#"
@@ -395,7 +593,7 @@ impl LedgerRepository {
                 "#,
             )
             .bind(tx_id)
-            .bind(*account_id)
+            .bind(state.id)
             .bind(&entry.currency)
             .bind(entry.amount)
             .bind(next_balance)
@@ -404,7 +602,7 @@ impl LedgerRepository {
         }
 
         // 6. Persist final account balances and bump optimistic version.
-        for (account_id, final_balance, _) in account_states.values() {
+        for state in account_states.values() {
             sqlx::query(
                 r#"
                 UPDATE accounts
@@ -412,8 +610,8 @@ impl LedgerRepository {
                 WHERE id = $2
                 "#,
             )
-            .bind(*final_balance)
-            .bind(*account_id)
+            .bind(state.balance)
+            .bind(state.id)
             .execute(&mut *tx)
             .await?;
         }
@@ -651,11 +849,11 @@ impl LedgerRepository {
             slot.1 = slot.1.checked_add(entry.amount).ok_or(LedgerError::Overflow)?;
         }
 
-        let mut account_states: BTreeMap<String, (Uuid, i64, bool)> = BTreeMap::new();
+        let mut account_states: BTreeMap<String, AccountState> = BTreeMap::new();
         for (code, (expected_currency, delta)) in &net_deltas {
             let row = sqlx::query(
                 r#"
-                SELECT id, currency, balance, allow_negative
+                SELECT id, currency, balance, allow_negative, held_balance, status
                 FROM accounts
                 WHERE code = $1
                 FOR UPDATE
@@ -670,6 +868,8 @@ impl LedgerRepository {
             let acct_currency: String = row.get("currency");
             let balance: i64 = row.get("balance");
             let allow_negative: bool = row.get("allow_negative");
+            let held_balance: i64 = row.get("held_balance");
+            let status: String = row.get("status");
 
             if acct_currency.trim() != *expected_currency {
                 return Err(LedgerError::CurrencyMismatch {
@@ -679,16 +879,17 @@ impl LedgerRepository {
                 });
             }
 
-            let new_balance = balance.checked_add(*delta).ok_or(LedgerError::Overflow)?;
-            if !allow_negative && new_balance < 0 {
-                return Err(LedgerError::InsufficientFunds {
-                    account_code: (*code).to_string(),
-                    balance,
-                    delta: *delta,
-                });
-            }
-
-            account_states.insert((*code).to_string(), (id, balance, allow_negative));
+            let state = AccountState {
+                id,
+                currency: acct_currency.trim().to_string(),
+                balance,
+                allow_negative,
+                held_balance,
+                status,
+                dirty_bumps: 0,
+            };
+            state.next_balance(code, balance, *delta)?;
+            account_states.insert((*code).to_string(), state);
         }
 
         let tx_id = Uuid::now_v7();
@@ -735,23 +936,12 @@ impl LedgerRepository {
         .await?;
 
         for entry in &reversal_entries {
-            let (account_id, running_balance, allow_negative) = account_states
+            let state = account_states
                 .get_mut(&entry.account_code)
                 .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
-
-            let next_balance = running_balance
-                .checked_add(entry.amount)
-                .ok_or(LedgerError::Overflow)?;
-
-            if !*allow_negative && next_balance < 0 {
-                return Err(LedgerError::InsufficientFunds {
-                    account_code: entry.account_code.clone(),
-                    balance: *running_balance,
-                    delta: entry.amount,
-                });
-            }
-
-            *running_balance = next_balance;
+            let next_balance =
+                state.next_balance(&entry.account_code, state.balance, entry.amount)?;
+            state.balance = next_balance;
 
             sqlx::query(
                 r#"
@@ -760,7 +950,7 @@ impl LedgerRepository {
                 "#,
             )
             .bind(tx_id)
-            .bind(*account_id)
+            .bind(state.id)
             .bind(&entry.currency)
             .bind(entry.amount)
             .bind(next_balance)
@@ -768,7 +958,7 @@ impl LedgerRepository {
             .await?;
         }
 
-        for (account_id, final_balance, _) in account_states.values() {
+        for state in account_states.values() {
             sqlx::query(
                 r#"
                 UPDATE accounts
@@ -776,8 +966,8 @@ impl LedgerRepository {
                 WHERE id = $2
                 "#,
             )
-            .bind(final_balance)
-            .bind(account_id)
+            .bind(state.balance)
+            .bind(state.id)
             .execute(&mut *tx)
             .await?;
         }
@@ -838,7 +1028,7 @@ impl LedgerRepository {
         // 2. Bulk lock all distinct accounts in sorted order.
         let acct_rows = sqlx::query(
             r#"
-            SELECT id, code, currency, balance, allow_negative
+            SELECT id, code, currency, balance, allow_negative, held_balance, status
             FROM accounts
             WHERE code = ANY($1)
             ORDER BY code
@@ -848,14 +1038,6 @@ impl LedgerRepository {
         .bind(&account_codes)
         .fetch_all(&mut *tx)
         .await?;
-
-        struct AccountState {
-            id: Uuid,
-            currency: String,
-            balance: i64,
-            allow_negative: bool,
-            dirty_bumps: i64,
-        }
 
         let mut accounts: HashMap<String, AccountState> = HashMap::with_capacity(acct_rows.len());
         for row in acct_rows {
@@ -868,6 +1050,8 @@ impl LedgerRepository {
                     currency: currency.trim().to_string(),
                     balance: row.get("balance"),
                     allow_negative: row.get("allow_negative"),
+                    held_balance: row.get("held_balance"),
+                    status: row.get("status"),
                     dirty_bumps: 0,
                 },
             );
@@ -929,18 +1113,13 @@ impl LedgerRepository {
                     .get(entry.account_code.as_str())
                     .copied()
                     .unwrap_or(state.balance);
-                let Some(next) = running.checked_add(entry.amount) else {
-                    cmd_err = Some(LedgerError::Overflow);
-                    break;
+                let next = match state.next_balance(&entry.account_code, running, entry.amount) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        cmd_err = Some(err);
+                        break;
+                    }
                 };
-                if !state.allow_negative && next < 0 {
-                    cmd_err = Some(LedgerError::InsufficientFunds {
-                        account_code: entry.account_code.clone(),
-                        balance: running,
-                        delta: entry.amount,
-                    });
-                    break;
-                }
                 running_balances.insert(entry.account_code.as_str(), next);
                 entry_balances.push(next);
             }

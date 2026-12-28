@@ -5,19 +5,22 @@ Minimalist double-entry ledger core engine using the **Single-Writer Principle**
 ## Architecture
 
 ```
-Producers -> RabbitMQ (ledger.commands, prefetch=1) -> Single-Writer Engine (Rust) -> PostgreSQL (5 tables)
+Producers -> RabbitMQ (ledger.commands, prefetch=1) -> Single-Writer Engine (Rust) -> PostgreSQL (6 tables)
                                                               |
                                                  permanent err -> ledger.commands.dlq
                                                  transient err -> nack + requeue
 ```
 
-## Core Schema (5 Tables)
+## Core Schema (6 Tables)
 
-1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `allow_negative`, optimistic `version`.
+1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)`.
 3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with `balance_after` snapshot.
 4. `fx_rates` — time-stamped exchange rates by base/quote currency, source, and effective time.
 5. `transaction_reversals` — one-to-one mapping between an original transaction and its reversal.
+6. `fund_holds` — idempotent fund reservations with `held` and `released` states.
+
+Accounts can be `active`, `frozen`, or `closed`. Frozen accounts reject debits but accept credits. Closed accounts reject all entries and are terminal. An account can close only when its ledger balance and held balance are both zero.
 
 ## Quick Start
 
@@ -105,13 +108,42 @@ Reverse a transaction:
 
 Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing reversal.
 
+Hold funds against an available balance:
+```json
+{
+  "type": "hold_funds",
+  "idempotency_key": "hold-0001",
+  "account_code": "user:alice",
+  "amount": 400
+}
+```
+
+Release a hold by its ID (repeating the release is idempotent):
+```json
+{
+  "type": "release_hold",
+  "hold_id": "<hold-uuid>"
+}
+```
+
+Change an account state:
+```json
+{
+  "type": "set_account_status",
+  "account_code": "user:alice",
+  "status": "frozen"
+}
+```
+
+Holds require an `active` account and cannot exceed `available_balance`. A transaction cannot reduce an account below its held balance, even when `allow_negative` is enabled.
+
 ## HTTP API
 
 The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1:8080` and must be a loopback address. All endpoints require `Authorization: Bearer <API_TOKEN>`.
 
 - `POST /commands` — publish a JSON `LedgerCommand`.
 - `GET /health`
-- `GET /accounts/{code}`
+- `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
 - `GET /transactions/{id}`
 - `GET /fx-rates?base=USD&quote=IDR`
 
@@ -142,4 +174,12 @@ With PostgreSQL running, execute the reversal integration test:
 cargo run --bin reversal_e2e_test
 ```
 
-It verifies regular and FX reversals, balance restoration, and duplicate-reversal protection. GitHub Actions runs `cargo check`, `cargo test`, and `cargo clippy` on pushes and pull requests.
+It verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
+
+With PostgreSQL running, execute the balance semantics integration test:
+
+```bash
+cargo run --bin balance_e2e_test
+```
+
+It verifies holds, available-balance enforcement, idempotent release, frozen/closed account rules, and batch enforcement. GitHub Actions runs `cargo check`, `cargo test`, and `cargo clippy` on pushes and pull requests.

@@ -196,6 +196,51 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                     Err(err) => nack_by_error(&delivery, &err).await?,
                 }
             }
+            LedgerCommand::HoldFunds(hold_cmd) => {
+                if !tx_cmds.is_empty() {
+                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                }
+                match repo.hold_funds(&hold_cmd).await {
+                    Ok(hold_id) => {
+                        info!(
+                            hold_id = %hold_id,
+                            account_code = %hold_cmd.account_code,
+                            amount = hold_cmd.amount,
+                            "funds held"
+                        );
+                        delivery.ack(BasicAckOptions::default()).await?;
+                    }
+                    Err(err) => nack_by_error(&delivery, &err).await?,
+                }
+            }
+            LedgerCommand::ReleaseHold(release_cmd) => {
+                if !tx_cmds.is_empty() {
+                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                }
+                match repo.release_hold(&release_cmd).await {
+                    Ok(()) => {
+                        info!(hold_id = %release_cmd.hold_id, "funds hold released");
+                        delivery.ack(BasicAckOptions::default()).await?;
+                    }
+                    Err(err) => nack_by_error(&delivery, &err).await?,
+                }
+            }
+            LedgerCommand::SetAccountStatus(status_cmd) => {
+                if !tx_cmds.is_empty() {
+                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                }
+                match repo.set_account_status(&status_cmd).await {
+                    Ok(()) => {
+                        info!(
+                            account_code = %status_cmd.account_code,
+                            status = %status_cmd.status,
+                            "account status updated"
+                        );
+                        delivery.ack(BasicAckOptions::default()).await?;
+                    }
+                    Err(err) => nack_by_error(&delivery, &err).await?,
+                }
+            }
         }
     }
 

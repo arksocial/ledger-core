@@ -1,0 +1,218 @@
+#[path = "../config.rs"]
+mod config;
+#[path = "../db.rs"]
+mod db;
+#[path = "../domain.rs"]
+mod domain;
+#[path = "../error.rs"]
+mod error;
+
+use std::time::Duration;
+
+use sqlx::postgres::PgPoolOptions;
+use sqlx::Row;
+
+use crate::config::Config;
+use crate::db::LedgerRepository;
+use crate::domain::{
+    CreateAccountCmd, EntryInput, HoldFundsCmd, PostTransactionCmd, ReleaseHoldCmd,
+    SetAccountStatusCmd,
+};
+use crate::error::LedgerError;
+
+fn transaction(key: String, entries: Vec<EntryInput>) -> PostTransactionCmd {
+    PostTransactionCmd {
+        idempotency_key: key,
+        currency: "USD".into(),
+        description: String::new(),
+        metadata: serde_json::json!({}),
+        expires_at: None,
+        entries,
+    }
+}
+
+fn entry(account_code: String, amount: i64) -> EntryInput {
+    EntryInput {
+        account_code,
+        amount,
+    }
+}
+
+async fn account_state(pool: &sqlx::PgPool, code: &str) -> anyhow::Result<(i64, i64, String)> {
+    let row = sqlx::query("SELECT balance, held_balance, status FROM accounts WHERE code = $1")
+        .bind(code)
+        .fetch_one(pool)
+        .await?;
+    let balance: i64 = row.get("balance");
+    let held_balance: i64 = row.get("held_balance");
+    let status: String = row.get("status");
+    Ok((balance, held_balance, status))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
+    let config = Config::from_env();
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&config.database_url)
+        .await?;
+    let repo = LedgerRepository::new(pool.clone());
+    repo.run_migrations().await?;
+
+    let run_id = uuid::Uuid::now_v7().simple().to_string();
+    let short_id = &run_id[run_id.len() - 8..];
+    let a = format!("user:balance:a:{short_id}");
+    let b = format!("user:balance:b:{short_id}");
+    let c = format!("user:balance:c:{short_id}");
+    let d = format!("user:balance:d:{short_id}");
+
+    for (code, allow_negative) in [(&a, false), (&b, true), (&c, false), (&d, true)] {
+        repo.create_account(&CreateAccountCmd {
+            code: code.clone(),
+            currency: "USD".into(),
+            allow_negative,
+        })
+        .await?;
+    }
+
+    repo.post_transaction(&transaction(
+        format!("balance:fund:{short_id}"),
+        vec![entry(a.clone(), 1000), entry(b.clone(), -1000)],
+    ))
+    .await?;
+
+    let hold = repo
+        .hold_funds(&HoldFundsCmd {
+            idempotency_key: format!("balance:hold:{short_id}"),
+            account_code: a.clone(),
+            amount: 400,
+        })
+        .await?;
+    let duplicate_hold = repo
+        .hold_funds(&HoldFundsCmd {
+            idempotency_key: format!("balance:hold:{short_id}"),
+            account_code: a.clone(),
+            amount: 400,
+        })
+        .await?;
+    anyhow::ensure!(hold == duplicate_hold, "hold replay created a new hold");
+    anyhow::ensure!(account_state(&pool, &a).await? == (1000, 400, "active".into()));
+
+    let insufficient = repo
+        .post_transaction(&transaction(
+            format!("balance:too-much:{short_id}"),
+            vec![entry(a.clone(), -700), entry(b.clone(), 700)],
+        ))
+        .await
+        .unwrap_err();
+    anyhow::ensure!(matches!(
+        insufficient,
+        LedgerError::InsufficientFunds { .. }
+    ));
+    anyhow::ensure!(account_state(&pool, &a).await?.0 == 1000);
+
+    repo.post_transaction(&transaction(
+        format!("balance:within-hold:{short_id}"),
+        vec![entry(a.clone(), -600), entry(b.clone(), 600)],
+    ))
+    .await?;
+    anyhow::ensure!(account_state(&pool, &a).await? == (400, 400, "active".into()));
+
+    let batch = repo
+        .post_transactions_batch(&[transaction(
+            format!("balance:batch-held:{short_id}"),
+            vec![entry(a.clone(), -1), entry(b.clone(), 1)],
+        )])
+        .await?;
+    anyhow::ensure!(
+        matches!(
+            batch.into_iter().next().unwrap(),
+            Err(LedgerError::InsufficientFunds { .. })
+        ),
+        "batch bypassed held funds"
+    );
+    anyhow::ensure!(account_state(&pool, &a).await?.0 == 400);
+
+    repo.release_hold(&ReleaseHoldCmd { hold_id: hold }).await?;
+    repo.release_hold(&ReleaseHoldCmd { hold_id: hold }).await?;
+    anyhow::ensure!(account_state(&pool, &a).await? == (400, 0, "active".into()));
+
+    repo.set_account_status(&SetAccountStatusCmd {
+        account_code: a.clone(),
+        status: "frozen".into(),
+    })
+    .await?;
+    let frozen = repo
+        .post_transaction(&transaction(
+            format!("balance:frozen-debit:{short_id}"),
+            vec![entry(a.clone(), -100), entry(b.clone(), 100)],
+        ))
+        .await
+        .unwrap_err();
+    anyhow::ensure!(matches!(frozen, LedgerError::AccountFrozen(_)));
+    let frozen_hold = repo
+        .hold_funds(&HoldFundsCmd {
+            idempotency_key: format!("balance:frozen-hold:{short_id}"),
+            account_code: a.clone(),
+            amount: 1,
+        })
+        .await
+        .unwrap_err();
+    anyhow::ensure!(matches!(frozen_hold, LedgerError::AccountFrozen(_)));
+
+    repo.post_transaction(&transaction(
+        format!("balance:frozen-credit:{short_id}"),
+        vec![entry(b.clone(), -100), entry(a.clone(), 100)],
+    ))
+    .await?;
+    anyhow::ensure!(account_state(&pool, &a).await? == (500, 0, "frozen".into()));
+
+    repo.set_account_status(&SetAccountStatusCmd {
+        account_code: a.clone(),
+        status: "active".into(),
+    })
+    .await?;
+    let close_nonzero = repo
+        .set_account_status(&SetAccountStatusCmd {
+            account_code: a.clone(),
+            status: "closed".into(),
+        })
+        .await
+        .unwrap_err();
+    anyhow::ensure!(matches!(close_nonzero, LedgerError::Validation(_)));
+
+    repo.set_account_status(&SetAccountStatusCmd {
+        account_code: c.clone(),
+        status: "frozen".into(),
+    })
+    .await?;
+    repo.set_account_status(&SetAccountStatusCmd {
+        account_code: c.clone(),
+        status: "closed".into(),
+    })
+    .await?;
+    let closed = repo
+        .post_transaction(&transaction(
+            format!("balance:closed-credit:{short_id}"),
+            vec![entry(d.clone(), -100), entry(c.clone(), 100)],
+        ))
+        .await
+        .unwrap_err();
+    anyhow::ensure!(matches!(closed, LedgerError::AccountClosed(_)));
+    let reopen = repo
+        .set_account_status(&SetAccountStatusCmd {
+            account_code: c.clone(),
+            status: "active".into(),
+        })
+        .await
+        .unwrap_err();
+    anyhow::ensure!(matches!(reopen, LedgerError::AccountClosed(_)));
+
+    println!("hold_id={hold}");
+    println!("hold_release_idempotent=ok");
+    println!("held_funds_enforced=ok");
+    println!("frozen_closed_states_enforced=ok");
+    Ok(())
+}

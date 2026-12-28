@@ -37,4 +37,4 @@ Continue the approved ledger-core balance semantics work: holds/reservations, av
 
 ## Final response summary
 
-Balance semantics are implemented locally and verified. The feature is ready for branch delivery and draft PR creation.
+Balance semantics are implemented, verified, committed as `640df3d`, and pushed on `vibe/balances-3d6ba3`. Draft PR #4 is open at https://github.com/arksocial/ledger-core/pull/4. CI monitoring was offered and is pending user approval.

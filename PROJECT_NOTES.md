@@ -1,0 +1,144 @@
+# ledger-core — Project Notes
+
+## Purpose
+
+`ledger-core` is a minimalist **double-entry ledger engine** written in Rust. It is a core accounting service, not a full banking application, REST API, or UI.
+
+Producers publish JSON commands to RabbitMQ. A single-writer Rust engine consumes them and persists the results to PostgreSQL.
+
+## Architecture
+
+```text
+Producers -> RabbitMQ (ledger.commands) -> Single-Writer Engine -> PostgreSQL
+                                                  |
+                                                  +-> permanent errors -> DLQ
+                                                  +-> transient errors -> nack + requeue
+```
+
+- The engine runs database migrations at startup.
+- The default RabbitMQ prefetch is `1`, preserving strict sequential processing.
+- When `AMQP_PREFETCH > 1`, regular `PostTransaction` commands can be micro-batched with a 10 ms flush window.
+- Account creation and FX transactions flush pending batches first to preserve ordering.
+
+## Supported Commands
+
+### `create_account`
+
+Creates an account with:
+
+- unique `code`
+- three-letter ISO `currency`
+- optional `allow_negative`
+
+### `post_transaction`
+
+Posts a regular double-entry transaction with:
+
+- unique `idempotency_key`
+- transaction `currency`
+- optional `description`, `metadata`, and `expires_at`
+- at least two entries
+- signed amounts in minor units
+
+Validation enforces non-zero amounts, checked arithmetic, zero-sum entries, account existence, currency matching, and sufficient funds unless the account allows negative balances.
+
+### `post_fx_transaction`
+
+Posts a cross-currency transaction with:
+
+- source and destination accounts/currencies/amounts
+- positive decimal `exchange_rate`
+- optional fee amount and fee account
+- optional clearing-account prefix
+
+FX commands expand into per-currency entries using clearing accounts such as `fx:clearing:USD`. Each currency must independently sum to zero. Clearing accounts are auto-provisioned with `allow_negative = true`, and FX audit data is stored in transaction metadata.
+
+### `set_fx_rate`
+
+Stores a time-stamped exchange rate in `fx_rates` with base currency, quote currency, decimal rate, source, and optional effective time.
+
+### `revalue_fx_transaction`
+
+Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency.
+
+## Database Model
+
+The schema has four main tables:
+
+- `accounts`: account identity, ISO currency, minor-unit balance, overdraft flag, and optimistic `version`.
+- `transactions`: immutable journal header with a unique `idempotency_key` and JSONB metadata.
+- `entries`: immutable double-entry legs with non-zero signed amounts, per-entry currency, and `balance_after` snapshots.
+- `fx_rates`: time-stamped exchange rates by base/quote currency, source, and effective time.
+
+Important invariants:
+
+- Entries for each transaction and currency must sum to zero.
+- Transaction and entry tables are append-only through database triggers.
+- Account updates and ledger inserts happen in atomic database transactions.
+- Accounts are locked in deterministic order to reduce deadlock risk.
+- Duplicate idempotency keys return the existing transaction as a replay.
+- Optional `expires_at` values are rejected once expired.
+
+## Error Handling
+
+- Permanent validation and business errors are nacked without requeue, routing messages to the DLQ.
+- Transient database and infrastructure errors are nacked with requeue for retry.
+- Invalid JSON messages are sent to the DLQ.
+- In batch mode, invalid commands are isolated to their own result without rolling back valid commands.
+
+## Configuration
+
+Configuration is environment-driven. See `.env.example` and `src/config.rs` for defaults.
+
+Important variables:
+
+- `DATABASE_URL`
+- `AMQP_URL`
+- `LEDGER_QUEUE`
+- `LEDGER_DLQ`
+- `LEDGER_EXCHANGE`
+- `AMQP_PREFETCH`
+- `TX_TTL_SECS` — used by benchmark workloads to create expiring commands
+- `RUST_LOG`
+- `API_ADDR` — loopback-only API bind address, default `127.0.0.1:8080`
+- `API_TOKEN` — bearer token required by every API endpoint; API is disabled when unset
+
+## Project Structure
+
+- `src/main.rs` — application startup, migrations, API startup, and shutdown
+- `src/api.rs` — authenticated loopback-only HTTP command and query API
+- `src/config.rs` — environment configuration
+- `src/domain.rs` — command types, validation, FX expansion, and unit tests
+- `src/db.rs` — PostgreSQL repository, single transactions, FX transactions, and batch processing
+- `src/queue.rs` — RabbitMQ topology and single-writer consumer loop
+- `src/error.rs` — ledger errors and permanent/transient classification
+- `migrations/` — initial schema, cross-currency extension, and FX rate management
+- `src/bin/` — benchmark binaries
+- `docker-compose.yml` — local PostgreSQL and RabbitMQ services
+- `Makefile` — common development commands
+
+## Benchmarks
+
+- `bench_loans` — measures sequential versus batched loan-repayment processing and runs audit checks.
+- `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
+- `bench_e2e_rmq` — publishes mixed commands to RabbitMQ for end-to-end testing with a running engine.
+- `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
+
+The benchmark audit checks look for unbalanced transactions, balance drift, trial-balance errors, and invalid overdrafts.
+
+## Quick Start
+
+```bash
+cp .env.example .env
+make up
+make run
+```
+
+Verification:
+
+```bash
+make test
+make clippy
+```
+
+Operational warning: `make down` runs `docker compose down -v`, which removes Docker volumes, including local PostgreSQL data.

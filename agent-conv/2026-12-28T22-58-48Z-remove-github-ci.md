@@ -26,4 +26,4 @@ Run the project checks in the sandbox instead of GitHub Actions and remove the G
 
 ## Final response summary
 
-GitHub Actions CI has been removed locally and the equivalent checks pass in the sandbox. The change is ready for branch delivery and a draft pull request.
+GitHub Actions CI has been removed locally and the equivalent checks pass in the sandbox. Committed as `dc64c5c`, pushed on `vibe/remove-github-ci-3d6ba3`, and opened as draft PR #5 at https://github.com/arksocial/ledger-core/pull/5. PR #4 was left unchanged. CI monitoring was offered and is pending user approval.

@@ -162,7 +162,7 @@ curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application
   -d '{"confirm":true,"limit":100}' http://127.0.0.1:8080/dlq/replay
 ```
 
-Replay uses broker-confirmed publishes before acknowledging DLQ messages. Replay is at-least-once; a failure after publish can produce a duplicate, so ledger commands must remain idempotent by their idempotency keys.
+Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages. Replay requests time out after 30 seconds. Replay is at-least-once; a failure after publish can produce a duplicate, so ledger commands must remain idempotent by their idempotency keys.
 
 ## Verification
 
@@ -201,4 +201,4 @@ With RabbitMQ running, execute the observability integration test:
 cargo run --bin observability_e2e_test
 ```
 
-It verifies queue metrics and confirmed DLQ replay using temporary queues. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.
+It verifies queue metrics, confirmed DLQ replay, and DLQ preservation after an unroutable replay using temporary queues. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.

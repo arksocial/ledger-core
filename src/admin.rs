@@ -67,7 +67,7 @@ pub async fn replay_dlq(
     queue: &str,
     dlq: &str,
     limit: usize,
-) -> Result<usize, lapin::Error> {
+) -> anyhow::Result<usize> {
     let mut replayed = 0;
 
     for _ in 0..limit.min(100) {
@@ -79,13 +79,27 @@ pub async fn replay_dlq(
             .basic_publish(
                 exchange,
                 queue,
-                BasicPublishOptions::default(),
+                BasicPublishOptions {
+                    mandatory: true,
+                    ..Default::default()
+                },
                 &message.data,
                 message.properties.clone(),
             )
             .await
         {
-            Ok(confirmation) => confirmation.await,
+            Ok(confirmation) => match confirmation.await {
+                Ok(confirmation) => confirmation,
+                Err(err) => {
+                    message
+                        .nack(BasicNackOptions {
+                            requeue: true,
+                            ..Default::default()
+                        })
+                        .await?;
+                    return Err(err.into());
+                }
+            },
             Err(err) => {
                 message
                     .nack(BasicNackOptions {
@@ -93,34 +107,27 @@ pub async fn replay_dlq(
                         ..Default::default()
                     })
                     .await?;
-                return Err(err);
+                return Err(err.into());
             }
         };
 
-        match confirmation {
-            Ok(confirmation) if confirmation.is_ack() => {
-                message.ack(BasicAckOptions::default()).await?;
-                replayed += 1;
+        let acknowledged = confirmation.is_ack();
+        let returned = confirmation.take_message();
+        if !acknowledged || returned.is_some() {
+            message
+                .nack(BasicNackOptions {
+                    requeue: true,
+                    ..Default::default()
+                })
+                .await?;
+            if returned.is_some() {
+                return Err(anyhow::anyhow!("replay message was returned as unroutable"));
             }
-            Ok(_) => {
-                message
-                    .nack(BasicNackOptions {
-                        requeue: true,
-                        ..Default::default()
-                    })
-                    .await?;
-                break;
-            }
-            Err(err) => {
-                message
-                    .nack(BasicNackOptions {
-                        requeue: true,
-                        ..Default::default()
-                    })
-                    .await?;
-                return Err(err);
-            }
+            return Err(anyhow::anyhow!("replay publish was not acknowledged"));
         }
+
+        message.ack(BasicAckOptions::default()).await?;
+        replayed += 1;
     }
 
     Ok(replayed)

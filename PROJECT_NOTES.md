@@ -97,7 +97,8 @@ Important invariants:
 
 - `GET /metrics` returns queue and DLQ message/consumer depths as JSON.
 - `POST /dlq/replay` requires `{"confirm":true}` and optionally accepts `limit` (maximum 100 messages per request).
-- Replay uses a separate admin channel with broker-confirmed publishes before acknowledging DLQ messages.
+- Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages.
+- Replay requests time out after 30 seconds; queue topology is initialized before the API starts.
 - Replay is at-least-once; commands must remain idempotent if a failure occurs after publish.
 - All API endpoints remain authenticated and loopback-only.
 
@@ -140,7 +141,7 @@ Important variables:
 - `bench_e2e_rmq` — publishes mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
-- `observability_e2e_test` — verifies queue metrics and confirmed DLQ replay using temporary RabbitMQ queues.
+- `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, and preservation after unroutable replay using temporary RabbitMQ queues.
 
 The benchmark audit checks look for unbalanced transactions, balance drift, trial-balance errors, and invalid overdrafts.
 

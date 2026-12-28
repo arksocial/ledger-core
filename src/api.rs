@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use lapin::{
     options::{BasicPublishOptions, ConfirmSelectOptions},
-    BasicProperties, Channel,
+    BasicProperties, Channel, Connection,
 };
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::admin;
@@ -20,7 +22,7 @@ pub async fn run(
     token: String,
     repo: LedgerRepository,
     channel: Channel,
-    admin_channel: Channel,
+    admin_connection: Arc<Connection>,
     exchange: String,
     queue: String,
     dlq: String,
@@ -31,9 +33,10 @@ pub async fn run(
     if !socket.ip().is_loopback() {
         return Err(anyhow::anyhow!("API_ADDR must be a loopback address"));
     }
-    admin_channel
-        .confirm_select(ConfirmSelectOptions::default())
-        .await?;
+    let admin = AdminContext {
+        connection: admin_connection,
+        replay_lock: Arc::new(Mutex::new(())),
+    };
 
     let listener = TcpListener::bind(socket).await?;
     loop {
@@ -41,22 +44,13 @@ pub async fn run(
         let token = token.clone();
         let repo = repo.clone();
         let channel = channel.clone();
-        let admin_channel = admin_channel.clone();
+        let admin = admin.clone();
         let exchange = exchange.clone();
         let queue = queue.clone();
         let dlq = dlq.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_connection(
-                stream,
-                token,
-                repo,
-                channel,
-                admin_channel,
-                exchange,
-                queue,
-                dlq,
-            )
-            .await
+            if let Err(err) =
+                handle_connection(stream, token, repo, channel, admin, exchange, queue, dlq).await
             {
                 tracing::debug!(error = %err, "API connection ended with error");
             }
@@ -77,12 +71,18 @@ struct ReplayRequest {
     limit: Option<usize>,
 }
 
+#[derive(Clone)]
+struct AdminContext {
+    connection: Arc<Connection>,
+    replay_lock: Arc<Mutex<()>>,
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     token: String,
     repo: LedgerRepository,
     channel: Channel,
-    admin_channel: Channel,
+    admin_context: AdminContext,
     exchange: String,
     queue: String,
     dlq: String,
@@ -136,7 +136,7 @@ async fn handle_connection(
         &request.body,
         &repo,
         &channel,
-        &admin_channel,
+        &admin_context,
         &exchange,
         &queue,
         &dlq,
@@ -235,7 +235,7 @@ async fn route(
     body: &[u8],
     repo: &LedgerRepository,
     channel: &Channel,
-    admin_channel: &Channel,
+    admin_context: &AdminContext,
     exchange: &str,
     queue: &str,
     dlq: &str,
@@ -260,7 +260,8 @@ async fn route(
         }
         ("GET", "/health") => Ok((200, serde_json::json!({ "status": "ok" }))),
         ("GET", "/metrics") => {
-            let metrics = admin::metrics(admin_channel, queue, dlq).await?;
+            let channel = admin_context.connection.create_channel().await?;
+            let metrics = admin::metrics(&channel, queue, dlq).await?;
             Ok((200, serde_json::to_value(metrics)?))
         }
         ("POST", "/dlq/replay") => {
@@ -286,7 +287,19 @@ async fn route(
                     serde_json::json!({ "error": "limit must be positive" }),
                 ));
             }
-            let replayed = admin::replay_dlq(admin_channel, exchange, queue, dlq, limit).await?;
+            let replay = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let _guard = admin_context.replay_lock.lock().await;
+                let channel = admin_context.connection.create_channel().await?;
+                channel
+                    .confirm_select(ConfirmSelectOptions::default())
+                    .await?;
+                admin::replay_dlq(&channel, exchange, queue, dlq, limit).await
+            })
+            .await;
+            let replayed = match replay {
+                Ok(result) => result?,
+                Err(_) => return Ok((408, serde_json::json!({ "error": "replay timeout" }))),
+            };
             Ok((
                 200,
                 serde_json::json!({ "status": "replayed", "replayed": replayed }),

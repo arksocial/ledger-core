@@ -76,14 +76,39 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(message.data == payload, "replayed payload changed");
     message.ack(BasicAckOptions::default()).await?;
 
+    let missing_queue = format!("{queue}.missing");
     channel
+        .basic_publish(
+            "",
+            &dlq,
+            BasicPublishOptions::default(),
+            payload,
+            BasicProperties::default().with_delivery_mode(2),
+        )
+        .await?
+        .await?;
+    let unroutable = admin::replay_dlq(&channel, "", &missing_queue, &dlq, 1).await;
+    anyhow::ensure!(
+        unroutable.is_err(),
+        "unroutable replay should return an error"
+    );
+
+    let check_channel = connection.create_channel().await?;
+    let after_unroutable = admin::metrics(&check_channel, &queue, &dlq).await?;
+    anyhow::ensure!(
+        after_unroutable.dlq.messages == 1,
+        "unroutable replay should leave the original message in the DLQ"
+    );
+
+    check_channel
         .queue_delete(&queue, QueueDeleteOptions::default())
         .await?;
-    channel
+    check_channel
         .queue_delete(&dlq, QueueDeleteOptions::default())
         .await?;
 
     println!("queue_metrics=ok");
     println!("confirmed_dlq_replay=ok");
+    println!("unroutable_replay_preserves_dlq=ok");
     Ok(())
 }

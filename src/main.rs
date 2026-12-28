@@ -6,6 +6,7 @@ mod domain;
 mod error;
 mod queue;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
@@ -48,8 +49,10 @@ async fn main() -> anyhow::Result<()> {
             .await
         {
             Ok(connection) => {
+                let connection = Arc::new(connection);
                 let channel = connection.create_channel().await?;
-                let admin_channel = connection.create_channel().await?;
+                queue::setup_topology(&channel, &config).await?;
+                let api_connection = Arc::clone(&connection);
                 let api_repo = repo.clone();
                 let addr = config.api_addr.clone();
                 let exchange = config.exchange_name.clone();
@@ -62,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
                         token,
                         api_repo,
                         channel,
-                        admin_channel,
+                        api_connection,
                         exchange,
                         queue_name,
                         dlq_name,

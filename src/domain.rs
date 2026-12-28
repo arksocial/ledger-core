@@ -220,17 +220,11 @@ impl PostFxTransactionCmd {
                 "fee_account_code is required when fee_amount > 0".into(),
             ));
         }
-        if self.exchange_rate.trim().is_empty()
-            || self
-                .exchange_rate
-                .parse::<f64>()
-                .map(|r| !r.is_finite() || r <= 0.0)
-                .unwrap_or(true)
-        {
-            return Err(LedgerError::Validation(
+        parse_decimal_rate(&self.exchange_rate).map_err(|_| {
+            LedgerError::Validation(
                 "exchange_rate must be a positive finite decimal string".into(),
-            ));
-        }
+            )
+        })?;
         Ok(())
     }
 

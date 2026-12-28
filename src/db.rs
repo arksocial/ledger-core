@@ -612,13 +612,13 @@ impl LedgerRepository {
         }
 
         if let Some(row) = sqlx::query(
-            "SELECT id FROM transactions WHERE metadata->'reversal'->>'original_transaction_id' = $1",
+            "SELECT reversal_transaction_id FROM transaction_reversals WHERE original_transaction_id = $1",
         )
-        .bind(cmd.transaction_id.to_string())
+        .bind(cmd.transaction_id)
         .fetch_optional(&mut *tx)
         .await?
         {
-            let existing_id: Uuid = row.get("id");
+            let existing_id: Uuid = row.get("reversal_transaction_id");
             tx.commit().await?;
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
@@ -723,6 +723,14 @@ impl LedgerRepository {
         .bind(&cmd.idempotency_key)
         .bind(&description)
         .bind(&metadata)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO transaction_reversals (original_transaction_id, reversal_transaction_id) VALUES ($1, $2)",
+        )
+        .bind(cmd.transaction_id)
+        .bind(tx_id)
         .execute(&mut *tx)
         .await?;
 
@@ -900,57 +908,41 @@ impl LedgerRepository {
 
             // Dry-run this command against current in-memory balances so a failure
             // never partially mutates any account state.
-            let mut staged_deltas: HashMap<&str, i64> = HashMap::new();
+            let mut running_balances: HashMap<&str, i64> = HashMap::new();
+            let mut entry_balances = Vec::with_capacity(cmd.entries.len());
             let mut cmd_err: Option<LedgerError> = None;
 
             for entry in &cmd.entries {
-                match accounts.get(&entry.account_code) {
-                    None => {
-                        cmd_err = Some(LedgerError::AccountNotFound(entry.account_code.clone()));
-                        break;
-                    }
-                    Some(state) if state.currency != currency => {
-                        cmd_err = Some(LedgerError::CurrencyMismatch {
-                            account_code: entry.account_code.clone(),
-                            expected: currency.clone(),
-                            actual: state.currency.clone(),
-                        });
-                        break;
-                    }
-                    Some(_) => {
-                        let slot = staged_deltas
-                            .entry(entry.account_code.as_str())
-                            .or_insert(0);
-                        match slot.checked_add(entry.amount) {
-                            Some(v) => *slot = v,
-                            None => {
-                                cmd_err = Some(LedgerError::Overflow);
-                                break;
-                            }
-                        }
-                    }
+                let Some(state) = accounts.get(&entry.account_code) else {
+                    cmd_err = Some(LedgerError::AccountNotFound(entry.account_code.clone()));
+                    break;
+                };
+                if state.currency != currency {
+                    cmd_err = Some(LedgerError::CurrencyMismatch {
+                        account_code: entry.account_code.clone(),
+                        expected: currency.clone(),
+                        actual: state.currency.clone(),
+                    });
+                    break;
                 }
-            }
-
-            if cmd_err.is_none() {
-                for (code, delta) in &staged_deltas {
-                    let state = accounts.get(*code).unwrap();
-                    match state.balance.checked_add(*delta) {
-                        Some(next) if state.allow_negative || next >= 0 => {}
-                        Some(_) => {
-                            cmd_err = Some(LedgerError::InsufficientFunds {
-                                account_code: (*code).to_string(),
-                                balance: state.balance,
-                                delta: *delta,
-                            });
-                            break;
-                        }
-                        None => {
-                            cmd_err = Some(LedgerError::Overflow);
-                            break;
-                        }
-                    }
+                let running = running_balances
+                    .get(entry.account_code.as_str())
+                    .copied()
+                    .unwrap_or(state.balance);
+                let Some(next) = running.checked_add(entry.amount) else {
+                    cmd_err = Some(LedgerError::Overflow);
+                    break;
+                };
+                if !state.allow_negative && next < 0 {
+                    cmd_err = Some(LedgerError::InsufficientFunds {
+                        account_code: entry.account_code.clone(),
+                        balance: running,
+                        delta: entry.amount,
+                    });
+                    break;
                 }
+                running_balances.insert(entry.account_code.as_str(), next);
+                entry_balances.push(next);
             }
 
             if let Some(err) = cmd_err {
@@ -967,11 +959,17 @@ impl LedgerRepository {
             tx_descs.push(cmd.description.clone());
             tx_metas.push(cmd.metadata.clone());
 
-            for entry in &cmd.entries {
-                let state = accounts.get_mut(&entry.account_code).unwrap();
-                let next_balance = state.balance + entry.amount;
+            for (entry, next_balance) in cmd.entries.iter().zip(entry_balances) {
+                let state = accounts
+                    .get_mut(&entry.account_code)
+                    .ok_or_else(|| {
+                        LedgerError::AccountNotFound(entry.account_code.clone())
+                    })?;
                 state.balance = next_balance;
-                state.dirty_bumps += 1;
+                state.dirty_bumps = state
+                    .dirty_bumps
+                    .checked_add(1)
+                    .ok_or(LedgerError::Overflow)?;
 
                 ent_tx_ids.push(tx_id);
                 ent_acct_ids.push(state.id);

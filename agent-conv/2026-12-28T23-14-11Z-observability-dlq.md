@@ -36,4 +36,4 @@ Add metrics and DLQ administration as the next ledger-core increment.
 
 ## Final response summary
 
-Metrics and confirmed DLQ administration are implemented locally and verified. The change is ready for branch delivery and a draft pull request.
+Metrics and confirmed DLQ administration are implemented and verified. Committed as `7da6571`, pushed on `vibe/observability-3d6ba3`, and opened as draft PR #6 at https://github.com/arksocial/ledger-core/pull/6. CI monitoring was offered and is pending user approval.

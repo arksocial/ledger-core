@@ -5,6 +5,7 @@ mod db;
 mod domain;
 mod error;
 mod queue;
+mod reports;
 
 use std::sync::Arc;
 use std::time::Duration;

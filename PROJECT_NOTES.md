@@ -123,7 +123,6 @@ Important variables:
 - `src/bin/` — benchmark binaries
 - `docker-compose.yml` — local PostgreSQL and RabbitMQ services
 - `Makefile` — common development commands
-- `.github/workflows/ci.yml` — compile, test, and clippy CI checks
 
 ## Benchmarks
 

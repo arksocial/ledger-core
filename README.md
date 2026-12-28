@@ -142,4 +142,4 @@ With PostgreSQL running, execute the reversal integration test:
 cargo run --bin reversal_e2e_test
 ```
 
-It verifies regular and FX reversals, balance restoration, and duplicate-reversal protection. GitHub Actions runs `cargo check`, `cargo test`, and `cargo clippy` on pushes and pull requests.
+It verifies regular and FX reversals, balance restoration, and duplicate-reversal protection. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.

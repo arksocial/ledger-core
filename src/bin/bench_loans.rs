@@ -1,22 +1,11 @@
-#[path = "../commands.rs"]
-mod commands;
-#[path = "../config.rs"]
-mod config;
-#[path = "../db.rs"]
-mod db;
-#[path = "../domain.rs"]
-mod domain;
-#[path = "../error.rs"]
-mod error;
-
 use std::time::{Duration, Instant};
 
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
 
-use crate::config::Config;
-use crate::db::LedgerRepository;
-use crate::domain::{CreateAccountCmd, EntryInput, PostTransactionCmd};
+use ledger_core::config::Config;
+use ledger_core::db::LedgerRepository;
+use ledger_core::domain::{CreateAccountCmd, EntryInput, PostTransactionCmd};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

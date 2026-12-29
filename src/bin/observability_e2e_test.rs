@@ -1,10 +1,3 @@
-#[path = "../admin.rs"]
-mod admin;
-#[path = "../config.rs"]
-mod config;
-#[path = "../metrics.rs"]
-mod metrics;
-
 use lapin::{
     options::{
         BasicAckOptions, BasicGetOptions, BasicPublishOptions, ConfirmSelectOptions,
@@ -14,8 +7,9 @@ use lapin::{
     BasicProperties, Connection, ConnectionProperties,
 };
 
-use crate::config::Config;
-use crate::metrics::OperationalMetrics;
+use ledger_core::admin;
+use ledger_core::config::Config;
+use ledger_core::metrics::OperationalMetrics;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

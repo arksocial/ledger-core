@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::admin;
 use crate::db::LedgerRepository;
 use crate::domain::LedgerCommand;
+use crate::metrics::OperationalMetrics;
 use crate::reports;
 
 pub async fn run(
@@ -24,6 +25,7 @@ pub async fn run(
     repo: LedgerRepository,
     channel: Channel,
     admin_connection: Arc<Connection>,
+    metrics: Arc<OperationalMetrics>,
     exchange: String,
     queue: String,
     dlq: String,
@@ -37,6 +39,7 @@ pub async fn run(
     let admin = AdminContext {
         connection: admin_connection,
         replay_lock: Arc::new(Mutex::new(())),
+        metrics,
     };
 
     let listener = TcpListener::bind(socket).await?;
@@ -76,6 +79,7 @@ struct ReplayRequest {
 struct AdminContext {
     connection: Arc<Connection>,
     replay_lock: Arc<Mutex<()>>,
+    metrics: Arc<OperationalMetrics>,
 }
 
 async fn handle_connection(
@@ -262,8 +266,15 @@ async fn route(
         ("GET", "/health") => Ok((200, serde_json::json!({ "status": "ok" }))),
         ("GET", "/metrics") => {
             let channel = admin_context.connection.create_channel().await?;
-            let metrics = admin::metrics(&channel, queue, dlq).await?;
-            Ok((200, serde_json::to_value(metrics)?))
+            let queue_metrics = admin::metrics(&channel, queue, dlq).await?;
+            Ok((
+                200,
+                serde_json::json!({
+                    "queue": queue_metrics.queue,
+                    "dlq": queue_metrics.dlq,
+                    "operational": admin_context.metrics.snapshot(),
+                }),
+            ))
         }
         ("POST", "/dlq/replay") => {
             let request: ReplayRequest = match serde_json::from_slice(body) {
@@ -294,7 +305,10 @@ async fn route(
                 channel
                     .confirm_select(ConfirmSelectOptions::default())
                     .await?;
-                admin::replay_dlq(&channel, exchange, queue, dlq, limit).await
+                admin::replay_dlq_with_callback(&channel, exchange, queue, dlq, limit, |count| {
+                    admin_context.metrics.command_replayed(count);
+                })
+                .await
             })
             .await;
             let replayed = match replay {

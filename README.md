@@ -143,7 +143,7 @@ The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1
 
 - `POST /commands` — publish a JSON `LedgerCommand`.
 - `GET /health`
-- `GET /metrics` — queue and DLQ message/consumer depths.
+- `GET /metrics` — queue and DLQ message/consumer depths plus operational command counters, error rate, and processing latency.
 - `GET /reports/trial-balance?currency=USD` — read-only account and currency reconciliation report.
 - `POST /dlq/replay` — replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`.
 - `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
@@ -164,6 +164,18 @@ curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application
 ```
 
 Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages. Replay requests time out after 30 seconds. Replay is at-least-once; a failure after publish can produce a duplicate, so ledger commands must remain idempotent by their idempotency keys.
+
+### Operational metrics
+
+`GET /metrics` preserves the existing `queue` and `dlq` objects and adds an `operational` object. Its counters are process-local and reset when the engine restarts:
+
+- `commands_received`, `commands_succeeded`, `commands_failed`, `commands_failed_permanent`, and `commands_failed_transient` count consumer delivery attempts.
+- `invalid_payloads` counts malformed JSON deliveries; these are also permanent failures.
+- `dlq_replayed` counts messages whose confirmed replay publish and DLQ acknowledgement completed.
+- `error_rate` is `commands_failed / commands_received`, or `0` before any commands are received.
+- `processing_latency` contains `count`, `total_ms`, `average_ms`, and `max_ms`; latency values are milliseconds for completed delivery attempts, including failed attempts.
+
+Transient retries are counted as separate attempts. Metrics contain no command payloads, tokens, or other secrets.
 
 ## Verification
 
@@ -202,7 +214,7 @@ With RabbitMQ running, execute the observability integration test:
 cargo run --bin observability_e2e_test
 ```
 
-It verifies queue metrics, confirmed DLQ replay, and DLQ preservation after an unroutable replay using temporary queues.
+It verifies queue metrics, confirmed DLQ replay, operational replay counters, and DLQ preservation after an unroutable replay using temporary queues.
 
 With PostgreSQL running, execute the trial-balance integration test:
 

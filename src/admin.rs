@@ -68,6 +68,20 @@ pub async fn replay_dlq(
     dlq: &str,
     limit: usize,
 ) -> anyhow::Result<usize> {
+    replay_dlq_with_callback(channel, exchange, queue, dlq, limit, |_| {}).await
+}
+
+pub async fn replay_dlq_with_callback<F>(
+    channel: &Channel,
+    exchange: &str,
+    queue: &str,
+    dlq: &str,
+    limit: usize,
+    mut on_replayed: F,
+) -> anyhow::Result<usize>
+where
+    F: FnMut(usize),
+{
     let mut replayed = 0;
 
     for _ in 0..limit.min(100) {
@@ -128,6 +142,7 @@ pub async fn replay_dlq(
 
         message.ack(BasicAckOptions::default()).await?;
         replayed += 1;
+        on_replayed(1);
     }
 
     Ok(replayed)

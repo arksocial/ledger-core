@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod domain;
 mod error;
+mod metrics;
 mod queue;
 mod reports;
 
@@ -16,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::db::LedgerRepository;
+use crate::metrics::OperationalMetrics;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -44,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
     let repo = LedgerRepository::new(pool);
     repo.run_migrations().await?;
     info!("database migrations applied");
+    let operational_metrics = Arc::new(OperationalMetrics::default());
 
     if let Some(token) = config.api_token.clone() {
         match lapin::Connection::connect(&config.amqp_url, lapin::ConnectionProperties::default())
@@ -54,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
                 let channel = connection.create_channel().await?;
                 queue::setup_topology(&channel, &config).await?;
                 let api_connection = Arc::clone(&connection);
+                let api_metrics = Arc::clone(&operational_metrics);
                 let api_repo = repo.clone();
                 let addr = config.api_addr.clone();
                 let exchange = config.exchange_name.clone();
@@ -67,6 +71,7 @@ async fn main() -> anyhow::Result<()> {
                         api_repo,
                         channel,
                         api_connection,
+                        api_metrics,
                         exchange,
                         queue_name,
                         dlq_name,
@@ -84,8 +89,9 @@ async fn main() -> anyhow::Result<()> {
         info!("API_TOKEN not set; API server disabled");
     }
 
+    let writer_metrics = Arc::clone(&operational_metrics);
     tokio::select! {
-        res = queue::run_single_writer(&config, repo) => {
+        res = queue::run_single_writer(&config, repo, writer_metrics) => {
             if let Err(err) = res {
                 warn!(error = %err, "single-writer loop exited with error");
                 return Err(err.into());

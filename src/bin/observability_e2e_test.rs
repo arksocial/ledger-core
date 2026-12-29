@@ -2,6 +2,8 @@
 mod admin;
 #[path = "../config.rs"]
 mod config;
+#[path = "../metrics.rs"]
+mod metrics;
 
 use lapin::{
     options::{
@@ -13,6 +15,7 @@ use lapin::{
 };
 
 use crate::config::Config;
+use crate::metrics::OperationalMetrics;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -59,8 +62,16 @@ async fn main() -> anyhow::Result<()> {
         "DLQ should contain one test message"
     );
 
-    let replayed = admin::replay_dlq(&channel, "", &queue, &dlq, 10).await?;
+    let operational = OperationalMetrics::default();
+    let replayed = admin::replay_dlq_with_callback(&channel, "", &queue, &dlq, 10, |count| {
+        operational.command_replayed(count);
+    })
+    .await?;
     anyhow::ensure!(replayed == 1, "expected one replayed message");
+    anyhow::ensure!(
+        operational.snapshot().dlq_replayed == 1,
+        "operational metrics should count the confirmed replay"
+    );
 
     let after = admin::metrics(&channel, &queue, &dlq).await?;
     anyhow::ensure!(
@@ -109,6 +120,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("queue_metrics=ok");
     println!("confirmed_dlq_replay=ok");
+    println!("operational_replay_metrics=ok");
     println!("unroutable_replay_preserves_dlq=ok");
     Ok(())
 }

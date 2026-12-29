@@ -20,7 +20,7 @@ Loan origination, interest calculation, repayment schedules, collateral, and oth
 | FX manager | Manage currency conversion | Rates, clearing accounts, FX posting, revaluation, and P&L |
 | Observability manager | Expose operational health | Queue/DLQ depths, command counters, latency, error rate, and confirmed DLQ replay |
 | Report manager | Provide read-only reconciliation | Trial-balance and drift reporting implemented in phase 1 |
-| Scaling manager | Distribute write capacity safely | Planned in phase 3 |
+| Scaling manager | Distribute write capacity safely | Phase 4 design drafted; implementation requires approval |
 
 ## Phased Implementation Plan
 
@@ -111,7 +111,8 @@ Definition of done:
 ### Phase 4 — Scalability
 
 **Owner:** Scaling manager
-**Status:** Planned; requires a separate design and approval
+**Status:** Design drafted; implementation requires separate approval
+**Design:** [Phase 4 scalability and sharding design](phase-4-scalability-design.md)
 
 Steps:
 

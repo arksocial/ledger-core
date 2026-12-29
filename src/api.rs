@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::admin;
 use crate::db::LedgerRepository;
 use crate::domain::LedgerCommand;
+use crate::reports;
 
 pub async fn run(
     addr: &str,
@@ -304,6 +305,31 @@ async fn route(
                 200,
                 serde_json::json!({ "status": "replayed", "replayed": replayed }),
             ))
+        }
+        ("GET", "/reports/trial-balance") => {
+            let Some(currency) =
+                query_param(query, "currency").and_then(reports::normalize_currency)
+            else {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "currency must be a 3-letter ISO code" }),
+                ));
+            };
+            let report = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reports::trial_balance(repo.pool(), &currency),
+            )
+            .await
+            {
+                Ok(report) => report?,
+                Err(_) => {
+                    return Ok((
+                        408,
+                        serde_json::json!({ "error": "trial balance report timeout" }),
+                    ))
+                }
+            };
+            Ok((200, serde_json::to_value(report)?))
         }
         ("GET", "/fx-rates") => {
             let base = query_param(query, "base")

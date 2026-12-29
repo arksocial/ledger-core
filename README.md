@@ -144,6 +144,7 @@ The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1
 - `POST /commands` — publish a JSON `LedgerCommand`.
 - `GET /health`
 - `GET /metrics` — queue and DLQ message/consumer depths.
+- `GET /reports/trial-balance?currency=USD` — read-only account and currency reconciliation report.
 - `POST /dlq/replay` — replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`.
 - `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
 - `GET /transactions/{id}`
@@ -201,4 +202,20 @@ With RabbitMQ running, execute the observability integration test:
 cargo run --bin observability_e2e_test
 ```
 
-It verifies queue metrics, confirmed DLQ replay, and DLQ preservation after an unroutable replay using temporary queues. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.
+It verifies queue metrics, confirmed DLQ replay, and DLQ preservation after an unroutable replay using temporary queues.
+
+With PostgreSQL running, execute the trial-balance integration test:
+
+```bash
+cargo run --bin trial_balance_e2e_test
+```
+
+It verifies currency filtering, debit/credit totals, held and available balances, entry reconciliation, deliberate balance-drift detection, report indexes, and repeatable-read consistency.
+
+With PostgreSQL running, execute the bounded trial-balance scale benchmark:
+
+```bash
+TRIAL_BALANCE_SCALE_COUNT=1000 cargo run --bin bench_trial_balance
+```
+
+The benchmark defaults to 1,000 transactions and caps automatic runs at 100,000. Larger production-scale tests require a separately approved environment. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.

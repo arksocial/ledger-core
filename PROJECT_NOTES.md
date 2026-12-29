@@ -108,6 +108,9 @@ Important invariants:
 - Account rows compare entry-derived balances with stored ledger balances and include held and available balances.
 - Currency totals include debits, credits, net amount, entry count, and currency mismatches.
 - The report never posts entries or changes account state.
+- All report queries share one repeatable-read, read-only transaction with a five-second statement timeout.
+- The API applies a ten-second report timeout.
+- Migrations `0007`–`0010` add concurrent indexes for currency, account, and report date lookups.
 
 ## Configuration
 
@@ -150,7 +153,8 @@ Important variables:
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, and preservation after unroutable replay using temporary RabbitMQ queues.
-- `trial_balance_e2e_test` — verifies trial-balance reconciliation, currency filtering, holds, and drift detection.
+- `trial_balance_e2e_test` — verifies trial-balance reconciliation, currency filtering, holds, drift detection, report indexes, and snapshot isolation.
+- `bench_trial_balance` — measures trial-balance latency over a bounded transaction workload; defaults to 1,000 transactions and caps automatic runs at 100,000.
 
 The benchmark audit checks look for unbalanced transactions, balance drift, trial-balance errors, and invalid overdrafts.
 

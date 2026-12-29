@@ -51,6 +51,20 @@ async fn main() -> anyhow::Result<()> {
         baseline.totals.balanced,
         "test currency should start balanced"
     );
+    for index in [
+        "idx_entries_currency_account",
+        "idx_entries_account_created",
+        "idx_entries_currency_created",
+        "idx_transactions_created",
+    ] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1)",
+        )
+        .bind(index)
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(exists, "missing report index: {index}");
+    }
 
     let run_id = uuid::Uuid::now_v7().simple().to_string();
     let short_id = &run_id[run_id.len() - 8..];
@@ -141,6 +155,41 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(!drifted_a.reconciled, "drift should be detected");
     anyhow::ensure!(!drifted.reconciled, "report should fail reconciliation");
     anyhow::ensure!(drifted.totals.balanced, "entries should remain balanced");
+
+    let snapshot_account = format!("user:trial:snapshot:{short_id}");
+    repo.create_account(&CreateAccountCmd {
+        code: snapshot_account.clone(),
+        currency: "XXX".into(),
+        allow_negative: true,
+    })
+    .await?;
+    let mut snapshot = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *snapshot)
+        .await?;
+    let before: i64 = sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
+        .bind(&snapshot_account)
+        .fetch_one(&mut *snapshot)
+        .await?;
+    sqlx::query("UPDATE accounts SET balance = 1 WHERE code = $1")
+        .bind(&snapshot_account)
+        .execute(&pool)
+        .await?;
+    let during: i64 = sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
+        .bind(&snapshot_account)
+        .fetch_one(&mut *snapshot)
+        .await?;
+    anyhow::ensure!(before == 0 && during == before, "snapshot isolation failed");
+    snapshot.commit().await?;
+    let after: i64 = sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
+        .bind(&snapshot_account)
+        .fetch_one(&pool)
+        .await?;
+    anyhow::ensure!(after == 1, "concurrent update was not visible after commit");
+    sqlx::query("UPDATE accounts SET balance = 0 WHERE code = $1")
+        .bind(&snapshot_account)
+        .execute(&pool)
+        .await?;
 
     assert_eq!(reports::normalize_currency(" usd ").as_deref(), Some("USD"));
     assert!(reports::normalize_currency("US").is_none());

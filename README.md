@@ -210,4 +210,12 @@ With PostgreSQL running, execute the trial-balance integration test:
 cargo run --bin trial_balance_e2e_test
 ```
 
-It verifies currency filtering, debit/credit totals, held and available balances, entry reconciliation, and deliberate balance-drift detection. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.
+It verifies currency filtering, debit/credit totals, held and available balances, entry reconciliation, deliberate balance-drift detection, report indexes, and repeatable-read consistency.
+
+With PostgreSQL running, execute the bounded trial-balance scale benchmark:
+
+```bash
+TRIAL_BALANCE_SCALE_COUNT=1000 cargo run --bin bench_trial_balance
+```
+
+The benchmark defaults to 1,000 transactions and caps automatic runs at 100,000. Larger production-scale tests require a separately approved environment. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.

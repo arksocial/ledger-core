@@ -315,7 +315,20 @@ async fn route(
                     serde_json::json!({ "error": "currency must be a 3-letter ISO code" }),
                 ));
             };
-            let report = reports::trial_balance(repo.pool(), &currency).await?;
+            let report = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reports::trial_balance(repo.pool(), &currency),
+            )
+            .await
+            {
+                Ok(report) => report?,
+                Err(_) => {
+                    return Ok((
+                        408,
+                        serde_json::json!({ "error": "trial balance report timeout" }),
+                    ))
+                }
+            };
             Ok((200, serde_json::to_value(report)?))
         }
         ("GET", "/fx-rates") => {

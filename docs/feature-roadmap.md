@@ -46,6 +46,8 @@ Steps:
 5. Expose `GET /reports/trial-balance?currency=USD` through the authenticated API.
 6. Add PostgreSQL integration coverage for balanced, held, and drifted accounts.
 7. Update API and project documentation.
+8. Use a repeatable-read read-only snapshot, report indexes, and query timeouts.
+9. Add consistency checks and a bounded scale benchmark.
 
 Definition of done:
 
@@ -54,7 +56,8 @@ Definition of done:
 - Currency totals identify unbalanced entry groups.
 - Holds do not alter ledger balances.
 - Invalid currency requests are rejected.
-- Unit, integration, and API smoke checks pass.
+- Report queries share a consistent snapshot and have bounded execution time.
+- Unit, integration, consistency, scale-benchmark, and API smoke checks pass.
 
 ### Phase 2 — Operational Observability
 

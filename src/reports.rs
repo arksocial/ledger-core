@@ -47,6 +47,14 @@ pub fn normalize_currency(value: &str) -> Option<String> {
 pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<TrialBalanceReport> {
     let currency = normalize_currency(currency)
         .ok_or_else(|| anyhow::anyhow!("currency must be a 3-letter ISO code"))?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '5000'")
+        .execute(&mut *tx)
+        .await?;
+
     let account_rows = sqlx::query(
         r#"
         SELECT
@@ -67,7 +75,7 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
         "#,
     )
     .bind(&currency)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     let total_row = sqlx::query(
@@ -82,7 +90,7 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
         "#,
     )
     .bind(&currency)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
     let mismatch_row = sqlx::query(
@@ -94,8 +102,9 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
         "#,
     )
     .bind(&currency)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let mut accounts = Vec::with_capacity(account_rows.len());
     for row in account_rows {

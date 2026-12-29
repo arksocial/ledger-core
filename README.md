@@ -14,11 +14,11 @@ API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-w
 ## Core Schema (6 ledger tables + 3 durability tables)
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
-2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)`.
+2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)` and payload hash for new records.
 3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with `balance_after` snapshot.
 4. `fx_rates` — time-stamped exchange rates by base/quote currency, source, and effective time.
 5. `transaction_reversals` — one-to-one mapping between an original transaction and its reversal.
-6. `fund_holds` — idempotent fund reservations with `held` and `released` states.
+6. `fund_holds` — idempotent fund reservations with `held` and `released` states and payload hash for new records.
 7. `command_outbox` — durable API commands awaiting confirmed RabbitMQ publication.
 8. `command_receipts` — atomic command outcomes and permanent-failure receipts.
 9. `command_attempts` — persistent transient retry counts.
@@ -147,7 +147,7 @@ The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1
 - `POST /commands` — durably enqueue a JSON `LedgerCommand` through the transactional outbox; returns `command_id`.
 - `GET /health` — includes writer pause and circuit-breaker state.
 - `GET /metrics` — queue and DLQ depths, operational command counters, latency, and failsafe state.
-- `POST /failsafe/resume` — confirmed operator resume after reconciliation or circuit-breaker pause; requires `{"confirm":true}`.
+- `POST /failsafe/resume` — confirmed operator resume after reconciliation and broker health checks; requires `{"confirm":true}`.
 - `GET /reports/trial-balance?currency=USD` — read-only account and currency reconciliation report.
 - `POST /dlq/replay` — replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`.
 - `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
@@ -186,7 +186,9 @@ Replay uses isolated admin channels, serialized replay requests, mandatory routi
 
 The API stores the envelope in `command_outbox` before returning `202`. The relay publishes with broker confirmation and mandatory routing, then marks the row `sent`. A crash after publish can cause a duplicate delivery, but the command ID and payload hash make processing idempotent. Reusing an ID with a different payload is rejected. Ordinary duplicate requests return the original receipt; a confirmed DLQ replay adds `x-ledger-replay: true` so a permanently failed command can be retried after correcting its cause.
 
-The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Reconciliation query or report errors also pause the writer. While the writer is paused or the circuit is open, `POST /commands` returns `503` and the outbox relay stops publishing to provide backpressure. The confirmed `/failsafe/resume` endpoint performs a fresh reconciliation with a 30-second timeout and resumes only on a clean result.
+New transaction and hold records also bind their domain idempotency keys to payload hashes. Reusing one of those keys with a different payload is rejected. Legacy rows without a stored hash retain their previous replay behavior.
+
+The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Business validation outcomes do not reset infrastructure breaker health. Reconciliation query or report errors also pause the writer. While the writer is paused or the circuit is open, `POST /commands` returns `503` and the outbox relay stops publishing to provide backpressure. The confirmed `/failsafe/resume` endpoint performs a fresh reconciliation with a 30-second timeout and a bounded broker health check, and resumes only when both are clean.
 
 ### Operational metrics
 
@@ -254,6 +256,14 @@ cargo run --bin failsafe_e2e_test
 ```
 
 It verifies outbox deduplication, receipt replay, permanent-failure receipts, retry persistence, and reconciliation pause/resume.
+
+With PostgreSQL running, execute the idempotency integration test:
+
+```bash
+cargo run --bin idempotency_e2e_test
+```
+
+It verifies account-configuration conflicts, payload binding for regular and batch transactions, holds, FX, revaluation, and reversal replay behavior.
 
 The local recovery drill is available through `make recovery-drill`; see [the recovery runbook](docs/recovery-runbook.md). It requires explicit confirmation and loopback-only database URLs.
 

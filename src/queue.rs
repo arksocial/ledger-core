@@ -120,7 +120,6 @@ async fn run_writer(
             Err(err) => {
                 metrics.invalid_payload();
                 metrics.command_failed(started.elapsed(), true);
-                breaker.record_success();
                 warn!(error = %err, "invalid JSON payload: routing to DLQ");
                 nack(&delivery, false).await?;
                 continue;
@@ -139,7 +138,6 @@ async fn run_writer(
             Err(err) => {
                 metrics.command_failed(started.elapsed(), err.is_permanent());
                 if err.is_permanent() {
-                    breaker.record_success();
                     warn!(error = %err, "permanent error: routing message to DLQ");
                     nack(&delivery, false).await?;
                 } else {

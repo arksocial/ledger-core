@@ -29,6 +29,7 @@ pub async fn run(
     exchange: String,
     queue: String,
     dlq: String,
+    amqp_url: String,
 ) -> anyhow::Result<()> {
     let socket: SocketAddr = addr
         .parse()
@@ -42,6 +43,7 @@ pub async fn run(
         metrics,
         breaker,
         writer_control,
+        amqp_url,
     };
 
     let listener = TcpListener::bind(socket).await?;
@@ -88,6 +90,7 @@ struct AdminContext {
     metrics: Arc<OperationalMetrics>,
     breaker: CircuitBreaker,
     writer_control: WriterControl,
+    amqp_url: String,
 }
 
 async fn handle_connection(
@@ -340,9 +343,30 @@ async fn route(
             .await;
             match reconciliation {
                 Ok(Ok(true)) => {
-                    admin_context.writer_control.resume();
-                    admin_context.breaker.record_success();
-                    Ok((200, serde_json::json!({ "status": "resumed" })))
+                    let broker_health = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        admin::check_broker_health(&admin_context.amqp_url, queue, dlq),
+                    )
+                    .await;
+                    match broker_health {
+                        Ok(Ok(health)) if health.queue.consumers > 0 => {
+                            admin_context.writer_control.resume();
+                            admin_context.breaker.record_success();
+                            Ok((200, serde_json::json!({ "status": "resumed" })))
+                        }
+                        Ok(Ok(_)) => Ok((
+                            503,
+                            serde_json::json!({ "error": "writer is not consuming" }),
+                        )),
+                        Ok(Err(_)) => Ok((
+                            503,
+                            serde_json::json!({ "error": "broker health check failed" }),
+                        )),
+                        Err(_) => Ok((
+                            408,
+                            serde_json::json!({ "error": "broker health check timeout" }),
+                        )),
+                    }
                 }
                 Ok(Ok(false)) => Ok((
                     409,

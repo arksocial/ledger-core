@@ -43,6 +43,18 @@ async fn main() -> anyhow::Result<()> {
             .await?;
     }
 
+    let _health = admin::check_broker_health(&config.amqp_url, &queue, &dlq).await?;
+    let unavailable = admin::check_broker_health(
+        "amqp://guest:guest@127.0.0.1:1/%2f",
+        &queue,
+        &dlq,
+    )
+    .await;
+    anyhow::ensure!(
+        unavailable.is_err(),
+        "unavailable broker health check should fail"
+    );
+
     let payload = b"observability-test";
     channel
         .basic_publish(
@@ -128,6 +140,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     println!("queue_metrics=ok");
+    println!("broker_health_check=ok");
     println!("confirmed_dlq_replay=ok");
     println!("replay_marker=ok");
     println!("operational_replay_metrics=ok");

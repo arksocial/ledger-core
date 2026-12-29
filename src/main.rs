@@ -114,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
         let exchange = config.exchange_name.clone();
         let queue_name = config.queue_name.clone();
         let dlq_name = config.dlq_name.clone();
+        let amqp_url = config.amqp_url.clone();
         tokio::spawn(async move {
             if let Err(err) = api::run(
                 &addr,
@@ -126,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
                 exchange,
                 queue_name,
                 dlq_name,
+                amqp_url,
             )
             .await
             {

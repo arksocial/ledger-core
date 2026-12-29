@@ -61,6 +61,17 @@ pub async fn metrics(
     })
 }
 
+pub async fn check_broker_health(
+    amqp_url: &str,
+    queue: &str,
+    dlq: &str,
+) -> anyhow::Result<QueueMetrics> {
+    let connection = lapin::Connection::connect(amqp_url, lapin::ConnectionProperties::default()).await?;
+    let channel = connection.create_channel().await?;
+    let health = metrics(&channel, queue, dlq).await?;
+    Ok(health)
+}
+
 pub async fn replay_dlq(
     channel: &Channel,
     exchange: &str,

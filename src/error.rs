@@ -37,6 +37,9 @@ pub enum LedgerError {
     #[error("transaction request expired (TTL exceeded): {0}")]
     Expired(String),
 
+    #[error("transient error: {0}")]
+    Transient(String),
+
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 

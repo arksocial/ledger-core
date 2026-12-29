@@ -10,8 +10,11 @@ Loan origination, interest calculation, repayment schedules, collateral, and oth
 
 | Manager | Responsibility | Current capabilities |
 | --- | --- | --- |
-| Command API | Authenticate requests and publish commands | Loopback-only bearer-token API and JSON command intake |
-| Queue manager | Preserve command ordering and reliability | RabbitMQ single writer, micro-batching, retry, and DLQ routing |
+| Command API | Authenticate requests and durable command intake | Loopback-only bearer-token API and transactional outbox |
+| Command durability manager | Make every command idempotent and recoverable | Command envelopes, receipts, outbox, and persistent retry attempts |
+| Queue manager | Preserve command ordering and reliability | Reconnecting single writer, bounded retries, DLQ routing, and circuit breaking |
+| Resilience manager | Pause unsafe processing | Circuit-breaker health and reconciliation-driven writer pause/resume |
+| Recovery manager | Prove local recovery | Guarded backup/restore drill and recovery runbook |
 | Ledger repository | Persist atomic double-entry transactions | Idempotency, deterministic locking, constraints, and immutable entries |
 | Balance manager | Manage ledger and available balances | Holds, releases, available balance, and account states |
 | FX manager | Manage currency conversion | Rates, clearing accounts, FX posting, revaluation, and P&L |
@@ -79,7 +82,33 @@ Definition of done:
 - Unit, RabbitMQ integration, and authenticated API smoke checks cover counter behavior and failure cases.
 - Operational metrics expose no command payloads or secrets.
 
-### Phase 3 — Scalability
+### Phase 3 — Failsafe and Recovery
+
+**Owner:** Command durability, resilience, and recovery managers
+**Status:** Implemented in this change
+
+Steps:
+
+1. Add durable command envelopes and deterministic identity for legacy payloads.
+2. Persist API commands in a transactional outbox with confirmed relay publishing.
+3. Store command receipts atomically with ledger mutations and permanent-failure outcomes.
+4. Add persistent bounded retries, backoff, reconnects, and circuit breaking.
+5. Pause the writer on reconciliation drift, query errors, or timeout with confirmed operator resume after a clean check.
+6. Backpressure API intake and outbox publication while paused or open.
+7. Add a guarded local backup/restore drill, restored-ledger verification, and recovery runbook.
+8. Add failsafe integration and outage-recovery verification.
+
+Definition of done:
+
+- Duplicate command IDs cannot mutate ledger state twice or reuse a different payload.
+- Permanent failures preserve receipts without partial ledger changes.
+- Transient failures have bounded retries and recoverable DLQ behavior.
+- Broker outages do not discard durable API intake.
+- Reconciliation drift or report errors pause processing until confirmed operator resume after a clean reconciliation.
+- Paused or open-circuit states backpressure API intake and outbox publication.
+- Recovery tooling refuses non-loopback or mismatched targets, requires explicit confirmation, and verifies restored ledger invariants.
+
+### Phase 4 — Scalability
 
 **Owner:** Scaling manager
 **Status:** Planned; requires a separate design and approval

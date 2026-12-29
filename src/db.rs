@@ -3,8 +3,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::commands::{
+    command_hash, command_type, CommandEnvelope, CommandExecution, CommandOutcome, ParsedCommand,
+};
 use crate::domain::{
-    fx_revaluation_delta, CreateAccountCmd, EntryInput, FxEntry, HoldFundsCmd,
+    fx_revaluation_delta, CreateAccountCmd, EntryInput, FxEntry, HoldFundsCmd, LedgerCommand,
     PostFxTransactionCmd, PostTransactionCmd, PostedTransaction, ReleaseHoldCmd,
     RevalueFxTransactionCmd, ReverseTransactionCmd, SetAccountStatusCmd, SetFxRateCmd,
 };
@@ -13,6 +16,12 @@ use crate::error::LedgerError;
 #[derive(Clone)]
 pub struct LedgerRepository {
     pool: PgPool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboxRecord {
+    pub command_id: Uuid,
+    pub payload: serde_json::Value,
 }
 
 #[derive(Clone)]
@@ -60,6 +69,22 @@ impl AccountState {
     }
 }
 
+async fn finish_transaction<T>(
+    tx: Transaction<'_, Postgres>,
+    result: Result<T, LedgerError>,
+) -> Result<T, LedgerError> {
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
 impl LedgerRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -73,7 +98,311 @@ impl LedgerRepository {
         sqlx::migrate!("./migrations").run(&self.pool).await
     }
 
+    pub async fn enqueue_command(&self, envelope: &CommandEnvelope) -> Result<bool, LedgerError> {
+        let payload_hash = command_hash(&envelope.command)?;
+        let payload = serde_json::to_value(envelope)?;
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO command_outbox (command_id, command_type, payload, payload_hash)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (command_id) DO NOTHING
+            RETURNING command_id
+            "#,
+        )
+        .bind(envelope.command_id)
+        .bind(command_type(&envelope.command))
+        .bind(&payload)
+        .bind(payload_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if inserted.is_some() {
+            tx.commit().await?;
+            return Ok(true);
+        }
+
+        let existing =
+            sqlx::query("SELECT payload_hash FROM command_outbox WHERE command_id = $1 FOR UPDATE")
+                .bind(envelope.command_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let existing_hash: Uuid = existing.get("payload_hash");
+        if existing_hash != payload_hash {
+            let _ = tx.rollback().await;
+            return Err(LedgerError::Validation(
+                "command ID is already associated with a different payload".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(false)
+    }
+
+    pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, LedgerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT command_id, payload
+            FROM command_outbox
+            WHERE status = 'pending'
+            ORDER BY created_at, command_id
+            LIMIT $1
+            "#,
+        )
+        .bind(limit.min(1_000) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| OutboxRecord {
+                command_id: row.get("command_id"),
+                payload: row.get("payload"),
+            })
+            .collect())
+    }
+
+    pub async fn mark_outbox_sent(&self, command_id: Uuid) -> Result<(), LedgerError> {
+        sqlx::query(
+            "UPDATE command_outbox SET status = 'sent', sent_at = NOW() WHERE command_id = $1",
+        )
+        .bind(command_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn command_attempt_count(&self, command_id: Uuid) -> Result<u32, LedgerError> {
+        let row = sqlx::query("SELECT attempt_count FROM command_attempts WHERE command_id = $1")
+            .bind(command_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row
+            .map(|row| {
+                let count: i32 = row.get("attempt_count");
+                count.max(0) as u32
+            })
+            .unwrap_or(0))
+    }
+
+    pub async fn record_command_attempt(
+        &self,
+        command_id: Uuid,
+        error: &LedgerError,
+    ) -> Result<u32, LedgerError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO command_attempts (command_id, attempt_count, last_error)
+            VALUES ($1, 1, $2)
+            ON CONFLICT (command_id) DO UPDATE SET
+                attempt_count = command_attempts.attempt_count + 1,
+                last_error = EXCLUDED.last_error,
+                updated_at = NOW()
+            RETURNING attempt_count
+            "#,
+        )
+        .bind(command_id)
+        .bind(error.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let count: i32 = row.get("attempt_count");
+        Ok(count.max(0) as u32)
+    }
+
+    pub async fn clear_command_attempt(&self, command_id: Uuid) -> Result<(), LedgerError> {
+        sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+            .bind(command_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn execute_command(
+        &self,
+        parsed: &ParsedCommand,
+    ) -> Result<CommandExecution, LedgerError> {
+        let envelope = &parsed.envelope;
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            r#"
+            SELECT status, payload_hash, result, error
+            FROM command_receipts
+            WHERE command_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(envelope.command_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = existing {
+            let existing_hash: Uuid = row.get("payload_hash");
+            if existing_hash != parsed.payload_hash {
+                let _ = tx.rollback().await;
+                return Err(LedgerError::Validation(
+                    "command ID is already associated with a different payload".into(),
+                ));
+            }
+            let status: String = row.get("status");
+            match status.as_str() {
+                "succeeded" => {
+                    let result: serde_json::Value = row.get("result");
+                    let outcome: CommandOutcome = serde_json::from_value(result)?;
+                    return finish_transaction(
+                        tx,
+                        Ok(CommandExecution {
+                            outcome,
+                            replayed: true,
+                        }),
+                    )
+                    .await;
+                }
+                "failed_permanent" if !parsed.replay => {
+                    let error: String = row.get("error");
+                    let _ = tx.rollback().await;
+                    return Err(LedgerError::Validation(error));
+                }
+                "failed_permanent" => {
+                    sqlx::query("DELETE FROM command_receipts WHERE command_id = $1")
+                        .bind(envelope.command_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                _ => {
+                    let _ = tx.rollback().await;
+                    return Err(LedgerError::Transient(
+                        "command receipt is still processing".into(),
+                    ));
+                }
+            }
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO command_receipts (command_id, command_type, payload_hash, status)
+            VALUES ($1, $2, $3, 'processing')
+            "#,
+        )
+        .bind(envelope.command_id)
+        .bind(command_type(&envelope.command))
+        .bind(parsed.payload_hash)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SAVEPOINT ledger_command")
+            .execute(&mut *tx)
+            .await?;
+
+        let result = self.execute_command_tx(&mut tx, &envelope.command).await;
+        match result {
+            Ok(outcome) => {
+                let replayed =
+                    matches!(&outcome, CommandOutcome::Posted(posted) if posted.replayed);
+                let result_value = serde_json::to_value(&outcome)?;
+                sqlx::query(
+                    r#"
+                    UPDATE command_receipts
+                    SET status = 'succeeded', result = $1, error = NULL, updated_at = NOW()
+                    WHERE command_id = $2
+                    "#,
+                )
+                .bind(result_value)
+                .bind(envelope.command_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+                    .bind(envelope.command_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT ledger_command")
+                    .execute(&mut *tx)
+                    .await?;
+                finish_transaction(tx, Ok(CommandExecution { outcome, replayed })).await
+            }
+            Err(err) => {
+                sqlx::query("ROLLBACK TO SAVEPOINT ledger_command")
+                    .execute(&mut *tx)
+                    .await?;
+                if err.is_permanent() {
+                    sqlx::query(
+                        r#"
+                        UPDATE command_receipts
+                        SET status = 'failed_permanent', error = $1, updated_at = NOW()
+                        WHERE command_id = $2
+                        "#,
+                    )
+                    .bind(err.to_string())
+                    .bind(envelope.command_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+                        .bind(envelope.command_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query("RELEASE SAVEPOINT ledger_command")
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                    Err(err)
+                } else {
+                    let _ = tx.rollback().await;
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn execute_command_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        command: &LedgerCommand,
+    ) -> Result<CommandOutcome, LedgerError> {
+        match command {
+            LedgerCommand::CreateAccount(cmd) => self
+                .create_account_tx(tx, cmd)
+                .await
+                .map(CommandOutcome::Id),
+            LedgerCommand::PostTransaction(cmd) => self
+                .post_transaction_tx(tx, cmd)
+                .await
+                .map(CommandOutcome::Posted),
+            LedgerCommand::PostFxTransaction(cmd) => self
+                .post_fx_transaction_tx(tx, cmd)
+                .await
+                .map(CommandOutcome::Posted),
+            LedgerCommand::SetFxRate(cmd) => {
+                self.set_fx_rate_tx(tx, cmd).await.map(CommandOutcome::Id)
+            }
+            LedgerCommand::RevalueFxTransaction(cmd) => self
+                .revalue_fx_transaction_tx(tx, cmd)
+                .await
+                .map(CommandOutcome::Posted),
+            LedgerCommand::ReverseTransaction(cmd) => self
+                .reverse_transaction_tx(tx, cmd)
+                .await
+                .map(CommandOutcome::Posted),
+            LedgerCommand::HoldFunds(cmd) => {
+                self.hold_funds_tx(tx, cmd).await.map(CommandOutcome::Id)
+            }
+            LedgerCommand::ReleaseHold(cmd) => self
+                .release_hold_tx(tx, cmd)
+                .await
+                .map(|_| CommandOutcome::Unit),
+            LedgerCommand::SetAccountStatus(cmd) => self
+                .set_account_status_tx(tx, cmd)
+                .await
+                .map(|_| CommandOutcome::Unit),
+        }
+    }
+
     pub async fn create_account(&self, cmd: &CreateAccountCmd) -> Result<Uuid, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self.create_account_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn create_account_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &CreateAccountCmd,
+    ) -> Result<Uuid, LedgerError> {
         cmd.validate()?;
         let currency = cmd.currency.to_ascii_uppercase();
         let id = Uuid::now_v7();
@@ -90,13 +419,23 @@ impl LedgerRepository {
         .bind(&cmd.code)
         .bind(&currency)
         .bind(cmd.allow_negative)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await?;
 
         Ok(row.get("id"))
     }
 
     pub async fn set_fx_rate(&self, cmd: &SetFxRateCmd) -> Result<Uuid, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self.set_fx_rate_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn set_fx_rate_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &SetFxRateCmd,
+    ) -> Result<Uuid, LedgerError> {
         cmd.validate()?;
         let base = cmd.base_currency.to_ascii_uppercase();
         let quote = cmd.quote_currency.to_ascii_uppercase();
@@ -116,22 +455,30 @@ impl LedgerRepository {
         .bind(&cmd.rate)
         .bind(&cmd.source)
         .bind(cmd.effective_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await?;
         Ok(row.get("id"))
     }
 
     pub async fn hold_funds(&self, cmd: &HoldFundsCmd) -> Result<Uuid, LedgerError> {
-        cmd.validate()?;
         let mut tx = self.pool.begin().await?;
+        let result = self.hold_funds_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn hold_funds_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &HoldFundsCmd,
+    ) -> Result<Uuid, LedgerError> {
+        cmd.validate()?;
 
         if let Some(row) = sqlx::query("SELECT id FROM fund_holds WHERE idempotency_key = $1")
             .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
         {
             let hold_id = row.get("id");
-            tx.commit().await?;
             return Ok(hold_id);
         }
 
@@ -144,7 +491,7 @@ impl LedgerRepository {
             "#,
         )
         .bind(&cmd.account_code)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| LedgerError::AccountNotFound(cmd.account_code.clone()))?;
 
@@ -183,25 +530,33 @@ impl LedgerRepository {
         .bind(account_id)
         .bind(&cmd.idempotency_key)
         .bind(cmd.amount)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query("UPDATE accounts SET held_balance = $1, version = version + 1 WHERE id = $2")
             .bind(new_held)
             .bind(account_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
         Ok(hold_id)
     }
 
     pub async fn release_hold(&self, cmd: &ReleaseHoldCmd) -> Result<(), LedgerError> {
-        cmd.validate()?;
         let mut tx = self.pool.begin().await?;
+        let result = self.release_hold_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn release_hold_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &ReleaseHoldCmd,
+    ) -> Result<(), LedgerError> {
+        cmd.validate()?;
         let row = sqlx::query(
             "SELECT account_id, amount, status FROM fund_holds WHERE id = $1 FOR UPDATE",
         )
         .bind(cmd.hold_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| LedgerError::Validation("hold not found".into()))?;
 
@@ -209,13 +564,12 @@ impl LedgerRepository {
         let amount: i64 = row.get("amount");
         let hold_status: String = row.get("status");
         if hold_status == "released" {
-            tx.commit().await?;
             return Ok(());
         }
 
         let account = sqlx::query("SELECT held_balance FROM accounts WHERE id = $1 FOR UPDATE")
             .bind(account_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| LedgerError::AccountNotFound(account_id.to_string()))?;
         let held_balance: i64 = account.get("held_balance");
@@ -230,25 +584,33 @@ impl LedgerRepository {
 
         sqlx::query("UPDATE fund_holds SET status = 'released', released_at = NOW() WHERE id = $1")
             .bind(cmd.hold_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("UPDATE accounts SET held_balance = $1, version = version + 1 WHERE id = $2")
             .bind(new_held)
             .bind(account_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
         Ok(())
     }
 
     pub async fn set_account_status(&self, cmd: &SetAccountStatusCmd) -> Result<(), LedgerError> {
-        cmd.validate()?;
         let mut tx = self.pool.begin().await?;
+        let result = self.set_account_status_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn set_account_status_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &SetAccountStatusCmd,
+    ) -> Result<(), LedgerError> {
+        cmd.validate()?;
         let row = sqlx::query(
             "SELECT balance, held_balance, status FROM accounts WHERE code = $1 FOR UPDATE",
         )
         .bind(&cmd.account_code)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| LedgerError::AccountNotFound(cmd.account_code.clone()))?;
 
@@ -256,7 +618,6 @@ impl LedgerRepository {
         let held_balance: i64 = row.get("held_balance");
         let current: String = row.get("status");
         if current == cmd.status {
-            tx.commit().await?;
             return Ok(());
         }
         if current == "closed" {
@@ -284,9 +645,8 @@ impl LedgerRepository {
         sqlx::query("UPDATE accounts SET status = $1, version = version + 1 WHERE code = $2")
             .bind(&cmd.status)
             .bind(&cmd.account_code)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -298,19 +658,26 @@ impl LedgerRepository {
         &self,
         cmd: &PostTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self.post_transaction_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn post_transaction_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &PostTransactionCmd,
+    ) -> Result<PostedTransaction, LedgerError> {
         cmd.validate()?;
         let currency = cmd.currency.to_ascii_uppercase();
-
-        let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
 
         // 1. Idempotency check: if we already processed this key, return the existing tx.
         if let Some(row) = sqlx::query("SELECT id FROM transactions WHERE idempotency_key = $1")
             .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
         {
             let existing_id: Uuid = row.get("id");
-            tx.commit().await?;
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
                 idempotency_key: cmd.idempotency_key.clone(),
@@ -337,7 +704,7 @@ impl LedgerRepository {
                 "#,
             )
             .bind(*code)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
 
@@ -381,7 +748,7 @@ impl LedgerRepository {
         .bind(&cmd.idempotency_key)
         .bind(&cmd.description)
         .bind(&cmd.metadata)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         // 4. Insert immutable entry legs and track running balance_after.
@@ -404,7 +771,7 @@ impl LedgerRepository {
             .bind(&currency)
             .bind(entry.amount)
             .bind(next_balance)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
@@ -419,11 +786,9 @@ impl LedgerRepository {
             )
             .bind(state.balance)
             .bind(state.id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-
-        tx.commit().await?;
 
         Ok(PostedTransaction {
             transaction_id: tx_id,
@@ -440,22 +805,29 @@ impl LedgerRepository {
         &self,
         cmd: &PostFxTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self.post_fx_transaction_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn post_fx_transaction_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &PostFxTransactionCmd,
+    ) -> Result<PostedTransaction, LedgerError> {
         let fx_entries = cmd.expand_to_entries()?;
         let from_currency = cmd.from_currency.to_ascii_uppercase();
         let to_currency = cmd.to_currency.to_ascii_uppercase();
         let from_clearing_code = format!("{}:{}", cmd.clearing_prefix, from_currency);
         let to_clearing_code = format!("{}:{}", cmd.clearing_prefix, to_currency);
 
-        let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
-
         // 1. Idempotency check.
         if let Some(row) = sqlx::query("SELECT id FROM transactions WHERE idempotency_key = $1")
             .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
         {
             let existing_id: Uuid = row.get("id");
-            tx.commit().await?;
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
                 idempotency_key: cmd.idempotency_key.clone(),
@@ -477,7 +849,7 @@ impl LedgerRepository {
                 .bind(Uuid::now_v7())
                 .bind(&entry.account_code)
                 .bind(&entry.currency)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
         }
@@ -505,7 +877,7 @@ impl LedgerRepository {
                 "#,
             )
             .bind(*code)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
 
@@ -574,7 +946,7 @@ impl LedgerRepository {
         .bind(&cmd.idempotency_key)
         .bind(&cmd.description)
         .bind(&metadata)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         // 5. Insert immutable multi-currency entry legs.
@@ -597,7 +969,7 @@ impl LedgerRepository {
             .bind(&entry.currency)
             .bind(entry.amount)
             .bind(next_balance)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
@@ -612,11 +984,9 @@ impl LedgerRepository {
             )
             .bind(state.balance)
             .bind(state.id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-
-        tx.commit().await?;
 
         Ok(PostedTransaction {
             transaction_id: tx_id,
@@ -630,11 +1000,21 @@ impl LedgerRepository {
         &self,
         cmd: &RevalueFxTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = self.revalue_fx_transaction_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn revalue_fx_transaction_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &RevalueFxTransactionCmd,
+    ) -> Result<PostedTransaction, LedgerError> {
         cmd.validate()?;
 
         let row = sqlx::query("SELECT metadata FROM transactions WHERE id = $1")
             .bind(cmd.transaction_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| LedgerError::Validation("transaction not found".into()))?;
         let metadata: serde_json::Value = row.get("metadata");
@@ -680,7 +1060,7 @@ impl LedgerRepository {
                 "#,
             )
             .bind(cmd.transaction_id)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut **tx)
             .await?;
 
             for row in rows {
@@ -766,16 +1146,24 @@ impl LedgerRepository {
             ],
         };
 
-        self.post_transaction(&correction).await
+        self.post_transaction_tx(tx, &correction).await
     }
 
     pub async fn reverse_transaction(
         &self,
         cmd: &ReverseTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
-        cmd.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let result = self.reverse_transaction_tx(&mut tx, cmd).await;
+        finish_transaction(tx, result).await
+    }
 
-        let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
+    async fn reverse_transaction_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &ReverseTransactionCmd,
+    ) -> Result<PostedTransaction, LedgerError> {
+        cmd.validate()?;
 
         let rows = sqlx::query(
             r#"
@@ -787,7 +1175,7 @@ impl LedgerRepository {
             "#,
         )
         .bind(cmd.transaction_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
 
         if rows.is_empty() {
@@ -813,11 +1201,10 @@ impl LedgerRepository {
             "SELECT reversal_transaction_id FROM transaction_reversals WHERE original_transaction_id = $1",
         )
         .bind(cmd.transaction_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         {
             let existing_id: Uuid = row.get("reversal_transaction_id");
-            tx.commit().await?;
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
                 idempotency_key: cmd.idempotency_key.clone(),
@@ -828,11 +1215,10 @@ impl LedgerRepository {
 
         if let Some(row) = sqlx::query("SELECT id FROM transactions WHERE idempotency_key = $1")
             .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
         {
             let existing_id: Uuid = row.get("id");
-            tx.commit().await?;
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
                 idempotency_key: cmd.idempotency_key.clone(),
@@ -846,7 +1232,10 @@ impl LedgerRepository {
             let slot = net_deltas
                 .entry(entry.account_code.as_str())
                 .or_insert((entry.currency.as_str(), 0));
-            slot.1 = slot.1.checked_add(entry.amount).ok_or(LedgerError::Overflow)?;
+            slot.1 = slot
+                .1
+                .checked_add(entry.amount)
+                .ok_or(LedgerError::Overflow)?;
         }
 
         let mut account_states: BTreeMap<String, AccountState> = BTreeMap::new();
@@ -860,7 +1249,7 @@ impl LedgerRepository {
                 "#,
             )
             .bind(*code)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
 
@@ -924,7 +1313,7 @@ impl LedgerRepository {
         .bind(&cmd.idempotency_key)
         .bind(&description)
         .bind(&metadata)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         sqlx::query(
@@ -932,7 +1321,7 @@ impl LedgerRepository {
         )
         .bind(cmd.transaction_id)
         .bind(tx_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         for entry in &reversal_entries {
@@ -954,7 +1343,7 @@ impl LedgerRepository {
             .bind(&entry.currency)
             .bind(entry.amount)
             .bind(next_balance)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
@@ -968,11 +1357,9 @@ impl LedgerRepository {
             )
             .bind(state.balance)
             .bind(state.id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-
-        tx.commit().await?;
 
         Ok(PostedTransaction {
             transaction_id: tx_id,
@@ -997,6 +1384,19 @@ impl LedgerRepository {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
+        let mut tx = self.pool.begin().await?;
+        let result = self.post_transactions_batch_tx(&mut tx, cmds).await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn post_transactions_batch_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmds: &[PostTransactionCmd],
+    ) -> Result<Vec<Result<PostedTransaction, LedgerError>>, LedgerError> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut idem_keys: Vec<String> = Vec::with_capacity(cmds.len());
         let mut account_codes_set: HashSet<String> = HashSet::new();
@@ -1008,14 +1408,12 @@ impl LedgerRepository {
         }
         let account_codes: Vec<String> = account_codes_set.into_iter().collect();
 
-        let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
-
         // 1. Bulk idempotency check.
         let existing_rows = sqlx::query(
             "SELECT idempotency_key, id FROM transactions WHERE idempotency_key = ANY($1)",
         )
         .bind(&idem_keys)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
 
         let mut existing_keys: HashMap<String, Uuid> = HashMap::with_capacity(existing_rows.len());
@@ -1036,7 +1434,7 @@ impl LedgerRepository {
             "#,
         )
         .bind(&account_codes)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
 
         let mut accounts: HashMap<String, AccountState> = HashMap::with_capacity(acct_rows.len());
@@ -1141,9 +1539,7 @@ impl LedgerRepository {
             for (entry, next_balance) in cmd.entries.iter().zip(entry_balances) {
                 let state = accounts
                     .get_mut(&entry.account_code)
-                    .ok_or_else(|| {
-                        LedgerError::AccountNotFound(entry.account_code.clone())
-                    })?;
+                    .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
                 state.balance = next_balance;
                 state.dirty_bumps = state
                     .dirty_bumps
@@ -1177,7 +1573,7 @@ impl LedgerRepository {
             .bind(&tx_keys)
             .bind(&tx_descs)
             .bind(&tx_metas)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
 
             sqlx::query(
@@ -1191,7 +1587,7 @@ impl LedgerRepository {
             .bind(&ent_currencies)
             .bind(&ent_amounts)
             .bind(&ent_balances_after)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
 
             let mut upd_ids: Vec<Uuid> = Vec::new();
@@ -1217,11 +1613,10 @@ impl LedgerRepository {
             .bind(&upd_ids)
             .bind(&upd_bals)
             .bind(&upd_bumps)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
-        tx.commit().await?;
         Ok(results)
     }
 }

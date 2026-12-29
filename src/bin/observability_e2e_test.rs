@@ -10,7 +10,7 @@ use lapin::{
         BasicAckOptions, BasicGetOptions, BasicPublishOptions, ConfirmSelectOptions,
         QueueDeclareOptions, QueueDeleteOptions,
     },
-    types::FieldTable,
+    types::{AMQPValue, FieldTable},
     BasicProperties, Connection, ConnectionProperties,
 };
 
@@ -84,6 +84,15 @@ async fn main() -> anyhow::Result<()> {
         .basic_get(&queue, BasicGetOptions::default())
         .await?
         .expect("replayed message should be available");
+    let replay_marker = message
+        .properties
+        .headers()
+        .as_ref()
+        .and_then(|headers| headers.inner().get("x-ledger-replay"));
+    anyhow::ensure!(
+        matches!(replay_marker, Some(AMQPValue::Boolean(true))),
+        "replayed message should carry the explicit replay marker"
+    );
     anyhow::ensure!(message.data == payload, "replayed payload changed");
     message.ack(BasicAckOptions::default()).await?;
 
@@ -120,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("queue_metrics=ok");
     println!("confirmed_dlq_replay=ok");
+    println!("replay_marker=ok");
     println!("operational_replay_metrics=ok");
     println!("unroutable_replay_preserves_dlq=ok");
     Ok(())

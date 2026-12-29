@@ -3,10 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use lapin::{
-    options::{BasicPublishOptions, ConfirmSelectOptions},
-    BasicProperties, Channel, Connection,
-};
+use lapin::{options::ConfirmSelectOptions, Connection};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,18 +11,21 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::admin;
+use crate::commands;
 use crate::db::LedgerRepository;
-use crate::domain::LedgerCommand;
 use crate::metrics::OperationalMetrics;
+use crate::reconciliation;
 use crate::reports;
+use crate::resilience::{CircuitBreaker, WriterControl};
 
 pub async fn run(
     addr: &str,
     token: String,
     repo: LedgerRepository,
-    channel: Channel,
-    admin_connection: Arc<Connection>,
+    admin_connection: Option<Arc<Connection>>,
     metrics: Arc<OperationalMetrics>,
+    breaker: CircuitBreaker,
+    writer_control: WriterControl,
     exchange: String,
     queue: String,
     dlq: String,
@@ -40,6 +40,8 @@ pub async fn run(
         connection: admin_connection,
         replay_lock: Arc::new(Mutex::new(())),
         metrics,
+        breaker,
+        writer_control,
     };
 
     let listener = TcpListener::bind(socket).await?;
@@ -47,14 +49,13 @@ pub async fn run(
         let (stream, _) = listener.accept().await?;
         let token = token.clone();
         let repo = repo.clone();
-        let channel = channel.clone();
         let admin = admin.clone();
         let exchange = exchange.clone();
         let queue = queue.clone();
         let dlq = dlq.clone();
         tokio::spawn(async move {
             if let Err(err) =
-                handle_connection(stream, token, repo, channel, admin, exchange, queue, dlq).await
+                handle_connection(stream, token, repo, admin, exchange, queue, dlq).await
             {
                 tracing::debug!(error = %err, "API connection ended with error");
             }
@@ -75,18 +76,24 @@ struct ReplayRequest {
     limit: Option<usize>,
 }
 
+#[derive(serde::Deserialize)]
+struct ResumeRequest {
+    confirm: bool,
+}
+
 #[derive(Clone)]
 struct AdminContext {
-    connection: Arc<Connection>,
+    connection: Option<Arc<Connection>>,
     replay_lock: Arc<Mutex<()>>,
     metrics: Arc<OperationalMetrics>,
+    breaker: CircuitBreaker,
+    writer_control: WriterControl,
 }
 
 async fn handle_connection(
     mut stream: TcpStream,
     token: String,
     repo: LedgerRepository,
-    channel: Channel,
     admin_context: AdminContext,
     exchange: String,
     queue: String,
@@ -134,13 +141,14 @@ async fn handle_connection(
         .path
         .split_once('?')
         .unwrap_or((request.path.as_str(), ""));
+    let idempotency_key = request.headers.get("idempotency-key").map(String::as_str);
     match route(
         &request.method,
         path,
         query,
         &request.body,
+        idempotency_key,
         &repo,
-        &channel,
         &admin_context,
         &exchange,
         &queue,
@@ -238,8 +246,8 @@ async fn route(
     path: &str,
     query: &str,
     body: &[u8],
+    idempotency_key: Option<&str>,
     repo: &LedgerRepository,
-    channel: &Channel,
     admin_context: &AdminContext,
     exchange: &str,
     queue: &str,
@@ -247,25 +255,54 @@ async fn route(
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     match (method, path) {
         ("POST", "/commands") => {
-            let command: LedgerCommand = match serde_json::from_slice(body) {
-                Ok(command) => command,
-                Err(_) => return Ok((400, serde_json::json!({ "error": "invalid JSON command" }))),
+            if admin_context.writer_control.is_paused() || admin_context.breaker.is_open() {
+                return Ok((
+                    503,
+                    serde_json::json!({ "error": "command intake paused" }),
+                ));
+            }
+            let envelope = match commands::parse_api_command(body, idempotency_key) {
+                Ok(envelope) => envelope,
+                Err(err) => {
+                    return Ok((400, serde_json::json!({ "error": err })));
+                }
             };
-            let payload = serde_json::to_vec(&command)?;
-            channel
-                .basic_publish(
-                    exchange,
-                    queue,
-                    BasicPublishOptions::default(),
-                    &payload,
-                    BasicProperties::default().with_delivery_mode(2),
-                )
-                .await?;
-            Ok((202, serde_json::json!({ "status": "accepted" })))
+            match repo.enqueue_command(&envelope).await {
+                Ok(_) => Ok((
+                    202,
+                    serde_json::json!({
+                        "status": "accepted",
+                        "command_id": envelope.command_id,
+                    }),
+                )),
+                Err(err) if err.is_permanent() => {
+                    Ok((400, serde_json::json!({ "error": err.to_string() })))
+                }
+                Err(err) => Err(err.into()),
+            }
         }
-        ("GET", "/health") => Ok((200, serde_json::json!({ "status": "ok" }))),
+        ("GET", "/health") => {
+            let status = if admin_context.writer_control.is_paused() {
+                "paused"
+            } else if admin_context.breaker.is_open() {
+                "degraded"
+            } else {
+                "ok"
+            };
+            Ok((
+                200,
+                serde_json::json!({
+                    "status": status,
+                    "writer_paused": admin_context.writer_control.is_paused(),
+                    "circuit_breaker": admin_context.breaker.snapshot(),
+                }),
+            ))
+        }
         ("GET", "/metrics") => {
-            let channel = admin_context.connection.create_channel().await?;
+            let Some(connection) = admin_context.connection.clone() else {
+                return Ok((503, serde_json::json!({ "error": "broker unavailable" })));
+            };
+            let channel = connection.create_channel().await?;
             let queue_metrics = admin::metrics(&channel, queue, dlq).await?;
             Ok((
                 200,
@@ -273,8 +310,53 @@ async fn route(
                     "queue": queue_metrics.queue,
                     "dlq": queue_metrics.dlq,
                     "operational": admin_context.metrics.snapshot(),
+                    "failsafe": {
+                        "writer_paused": admin_context.writer_control.is_paused(),
+                        "circuit_breaker": admin_context.breaker.snapshot(),
+                    },
                 }),
             ))
+        }
+        ("POST", "/failsafe/resume") => {
+            let request: ResumeRequest = match serde_json::from_slice(body) {
+                Ok(request) => request,
+                Err(_) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "invalid resume request" }),
+                    ))
+                }
+            };
+            if !request.confirm {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "resume confirmation is required" }),
+                ));
+            }
+            let reconciliation = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                reconciliation::check_once(repo, &admin_context.writer_control),
+            )
+            .await;
+            match reconciliation {
+                Ok(Ok(true)) => {
+                    admin_context.writer_control.resume();
+                    admin_context.breaker.record_success();
+                    Ok((200, serde_json::json!({ "status": "resumed" })))
+                }
+                Ok(Ok(false)) => Ok((
+                    409,
+                    serde_json::json!({ "error": "reconciliation still failing" }),
+                )),
+                Ok(Err(_)) => Ok((
+                    503,
+                    serde_json::json!({ "error": "reconciliation check failed" }),
+                )),
+                Err(_) => Ok((
+                    408,
+                    serde_json::json!({ "error": "reconciliation check timeout" }),
+                )),
+            }
         }
         ("POST", "/dlq/replay") => {
             let request: ReplayRequest = match serde_json::from_slice(body) {
@@ -299,9 +381,12 @@ async fn route(
                     serde_json::json!({ "error": "limit must be positive" }),
                 ));
             }
+            let Some(connection) = admin_context.connection.clone() else {
+                return Ok((503, serde_json::json!({ "error": "broker unavailable" })));
+            };
             let replay = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 let _guard = admin_context.replay_lock.lock().await;
-                let channel = admin_context.connection.create_channel().await?;
+                let channel = connection.create_channel().await?;
                 channel
                     .confirm_select(ConfirmSelectOptions::default())
                     .await?;
@@ -509,6 +594,8 @@ async fn write_response(
         401 => "Unauthorized",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let headers = format!(

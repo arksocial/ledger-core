@@ -4,21 +4,18 @@
 
 `ledger-core` is a minimalist **double-entry ledger engine** written in Rust. It is a core accounting service, not a full banking application, REST API, or UI.
 
-Producers publish JSON commands to RabbitMQ. A single-writer Rust engine consumes them and persists the results to PostgreSQL.
+API commands are persisted in a PostgreSQL transactional outbox before RabbitMQ publication. A single-writer Rust engine consumes them and atomically persists ledger mutations and command receipts.
 
 ## Architecture
 
 ```text
-Producers -> RabbitMQ (ledger.commands) -> Single-Writer Engine -> PostgreSQL
-                                                  |
-                                                  +-> permanent errors -> DLQ
-                                                  +-> transient errors -> nack + requeue
+API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> PostgreSQL ledger + receipts
 ```
 
 - The engine runs database migrations at startup.
 - The default RabbitMQ prefetch is `1`, preserving strict sequential processing.
-- When `AMQP_PREFETCH > 1`, regular `PostTransaction` commands can be micro-batched with a 10 ms flush window.
-- Account creation and FX transactions flush pending batches first to preserve ordering.
+- Durable consumer deliveries execute one command per database transaction with receipt tracking.
+- The repository batch API remains available for benchmarks and direct callers; it is not required by the durable consumer path.
 
 ## Supported Commands
 
@@ -88,10 +85,12 @@ Important invariants:
 
 ## Error Handling
 
-- Permanent validation and business errors are nacked without requeue, routing messages to the DLQ.
-- Transient database and infrastructure errors are nacked with requeue for retry.
+- Permanent validation and business errors preserve a permanent receipt and are nacked without requeue, routing messages to the DLQ.
+- Ordinary duplicate commands return the stored receipt. A confirmed DLQ replay adds `x-ledger-replay: true`, allowing a permanently failed command to be retried after its cause is fixed.
+- API commands without an explicit identity receive a deterministic UUID derived from the payload hash; nil command and header IDs are rejected.
+- Transient database and infrastructure errors use persistent retry counts, exponential backoff, and bounded requeue attempts before DLQ routing.
 - Invalid JSON messages are sent to the DLQ.
-- In batch mode, invalid commands are isolated to their own result without rolling back valid commands.
+- The direct repository batch API isolates invalid commands without rolling back valid commands; the durable consumer uses atomic per-command execution.
 
 ## Observability and DLQ administration
 
@@ -99,6 +98,10 @@ Important invariants:
 - Operational counters cover received, succeeded, failed, permanently failed, transiently failed, invalid-payload, and replayed commands.
 - `error_rate` is failed divided by received attempts; processing latency reports count, total, average, and maximum milliseconds.
 - Metrics are process-local, count transient retries as separate attempts, and contain no command payloads or secrets.
+- The top-level `failsafe` object reports writer pause and circuit-breaker state.
+- Reconciliation drift, query errors, or report timeouts pause the writer; confirmed `/failsafe/resume` requests perform a fresh reconciliation with a 30-second timeout and resume only on a clean result.
+- `POST /failsafe/resume` requires `{"confirm":true}` and remains authenticated and loopback-only.
+- While the writer is paused or the circuit breaker is open, `POST /commands` returns `503` and the outbox relay stops publishing.
 - `POST /dlq/replay` requires `{"confirm":true}` and optionally accepts `limit` (maximum 100 messages per request).
 - Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages.
 - Replay requests time out after 30 seconds; queue topology is initialized before the API starts.
@@ -131,6 +134,10 @@ Important variables:
 - `RUST_LOG`
 - `API_ADDR` — loopback-only API bind address, default `127.0.0.1:8080`
 - `API_TOKEN` — bearer token required by every API endpoint; API is disabled when unset
+- `OUTBOX_POLL_MS`, `OUTBOX_BATCH_SIZE` — outbox relay polling and batch bounds
+- `MAX_RETRIES`, `RETRY_BACKOFF_MS` — transient retry limit and backoff base
+- `CIRCUIT_BREAKER_THRESHOLD`, `CIRCUIT_BREAKER_RESET_MS` — infrastructure failure protection
+- `RECONCILIATION_ENABLED`, `RECONCILIATION_INTERVAL_MS` — scheduled drift checks
 
 ## Project Structure
 
@@ -139,12 +146,18 @@ Important variables:
 - `src/admin.rs` — queue metrics and confirmed DLQ replay
 - `src/config.rs` — environment configuration
 - `src/domain.rs` — command types, validation, FX expansion, and unit tests
-- `src/db.rs` — PostgreSQL repository, single transactions, FX transactions, reversals, and batch processing
-- `src/queue.rs` — RabbitMQ topology, single-writer consumer loop, and command outcome instrumentation
+- `src/commands.rs` — durable command envelopes, identity hashing, and outcome types
+- `src/db.rs` — PostgreSQL repository, transaction-scoped command execution, outbox, receipts, and retries
+- `src/queue.rs` — RabbitMQ topology, reconnecting single-writer consumer, retry, and circuit-breaker flow
+- `src/outbox.rs` — confirmed transactional-outbox relay
+- `src/resilience.rs` — circuit breaker and writer pause controls
+- `src/reconciliation.rs` — scheduled drift checks and writer pause
 - `src/metrics.rs` — process-local operational counters and latency snapshots
 - `src/reports.rs` — read-only trial-balance and reconciliation reports
 - `src/error.rs` — ledger errors and permanent/transient classification
-- `migrations/` — initial schema, cross-currency extension, FX rate management, and ledger integrity constraints
+- `migrations/` — ledger schema, report indexes, and durable command/outbox/retry tables
+- `scripts/recovery_drill.sh` — confirmed loopback-only backup/restore drill
+- `docs/recovery-runbook.md` — recovery procedure and operator safeguards
 - `src/bin/` — benchmark binaries
 - `docker-compose.yml` — local PostgreSQL and RabbitMQ services
 - `Makefile` — common development commands
@@ -157,6 +170,7 @@ Important variables:
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
+- `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.
 - `trial_balance_e2e_test` — verifies trial-balance reconciliation, currency filtering, holds, drift detection, report indexes, and snapshot isolation.
 - `bench_trial_balance` — measures trial-balance latency over a bounded transaction workload; defaults to 1,000 transactions and caps automatic runs at 100,000.
 

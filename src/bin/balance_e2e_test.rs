@@ -1,26 +1,15 @@
-#[path = "../commands.rs"]
-mod commands;
-#[path = "../config.rs"]
-mod config;
-#[path = "../db.rs"]
-mod db;
-#[path = "../domain.rs"]
-mod domain;
-#[path = "../error.rs"]
-mod error;
-
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
 
-use crate::config::Config;
-use crate::db::LedgerRepository;
-use crate::domain::{
+use ledger_core::config::Config;
+use ledger_core::db::LedgerRepository;
+use ledger_core::domain::{
     CreateAccountCmd, EntryInput, HoldFundsCmd, PostTransactionCmd, ReleaseHoldCmd,
     SetAccountStatusCmd,
 };
-use crate::error::LedgerError;
+use ledger_core::error::LedgerError;
 
 fn transaction(key: String, entries: Vec<EntryInput>) -> PostTransactionCmd {
     PostTransactionCmd {

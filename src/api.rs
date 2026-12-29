@@ -22,14 +22,7 @@ pub async fn run(
     addr: &str,
     token: String,
     repo: LedgerRepository,
-    admin_connection: Option<Arc<Connection>>,
-    metrics: Arc<OperationalMetrics>,
-    breaker: CircuitBreaker,
-    writer_control: WriterControl,
-    exchange: String,
-    queue: String,
-    dlq: String,
-    amqp_url: String,
+    admin_context: AdminContext,
 ) -> anyhow::Result<()> {
     let socket: SocketAddr = addr
         .parse()
@@ -37,28 +30,15 @@ pub async fn run(
     if !socket.ip().is_loopback() {
         return Err(anyhow::anyhow!("API_ADDR must be a loopback address"));
     }
-    let admin = AdminContext {
-        connection: admin_connection,
-        replay_lock: Arc::new(Mutex::new(())),
-        metrics,
-        breaker,
-        writer_control,
-        amqp_url,
-    };
 
     let listener = TcpListener::bind(socket).await?;
     loop {
         let (stream, _) = listener.accept().await?;
         let token = token.clone();
         let repo = repo.clone();
-        let admin = admin.clone();
-        let exchange = exchange.clone();
-        let queue = queue.clone();
-        let dlq = dlq.clone();
+        let admin_context = admin_context.clone();
         tokio::spawn(async move {
-            if let Err(err) =
-                handle_connection(stream, token, repo, admin, exchange, queue, dlq).await
-            {
+            if let Err(err) = handle_connection(stream, token, repo, admin_context).await {
                 tracing::debug!(error = %err, "API connection ended with error");
             }
         });
@@ -84,13 +64,16 @@ struct ResumeRequest {
 }
 
 #[derive(Clone)]
-struct AdminContext {
-    connection: Option<Arc<Connection>>,
-    replay_lock: Arc<Mutex<()>>,
-    metrics: Arc<OperationalMetrics>,
-    breaker: CircuitBreaker,
-    writer_control: WriterControl,
-    amqp_url: String,
+pub struct AdminContext {
+    pub connection: Option<Arc<Connection>>,
+    pub replay_lock: Arc<Mutex<()>>,
+    pub metrics: Arc<OperationalMetrics>,
+    pub breaker: CircuitBreaker,
+    pub writer_control: WriterControl,
+    pub amqp_url: String,
+    pub exchange: String,
+    pub queue: String,
+    pub dlq: String,
 }
 
 async fn handle_connection(
@@ -98,9 +81,6 @@ async fn handle_connection(
     token: String,
     repo: LedgerRepository,
     admin_context: AdminContext,
-    exchange: String,
-    queue: String,
-    dlq: String,
 ) -> anyhow::Result<()> {
     let request = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -153,9 +133,6 @@ async fn handle_connection(
         idempotency_key,
         &repo,
         &admin_context,
-        &exchange,
-        &queue,
-        &dlq,
     )
     .await
     {
@@ -252,9 +229,6 @@ async fn route(
     idempotency_key: Option<&str>,
     repo: &LedgerRepository,
     admin_context: &AdminContext,
-    exchange: &str,
-    queue: &str,
-    dlq: &str,
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     match (method, path) {
         ("POST", "/commands") => {
@@ -306,7 +280,8 @@ async fn route(
                 return Ok((503, serde_json::json!({ "error": "broker unavailable" })));
             };
             let channel = connection.create_channel().await?;
-            let queue_metrics = admin::metrics(&channel, queue, dlq).await?;
+            let queue_metrics =
+                admin::metrics(&channel, &admin_context.queue, &admin_context.dlq).await?;
             Ok((
                 200,
                 serde_json::json!({
@@ -345,7 +320,11 @@ async fn route(
                 Ok(Ok(true)) => {
                     let broker_health = tokio::time::timeout(
                         std::time::Duration::from_secs(5),
-                        admin::check_broker_health(&admin_context.amqp_url, queue, dlq),
+                        admin::check_broker_health(
+                            &admin_context.amqp_url,
+                            &admin_context.queue,
+                            &admin_context.dlq,
+                        ),
                     )
                     .await;
                     match broker_health {
@@ -414,9 +393,16 @@ async fn route(
                 channel
                     .confirm_select(ConfirmSelectOptions::default())
                     .await?;
-                admin::replay_dlq_with_callback(&channel, exchange, queue, dlq, limit, |count| {
-                    admin_context.metrics.command_replayed(count);
-                })
+                admin::replay_dlq_with_callback(
+                    &channel,
+                    &admin_context.exchange,
+                    &admin_context.queue,
+                    &admin_context.dlq,
+                    limit,
+                    |count| {
+                        admin_context.metrics.command_replayed(count);
+                    },
+                )
                 .await
             })
             .await;

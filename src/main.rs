@@ -1,16 +1,4 @@
-mod admin;
-mod api;
-mod commands;
-mod config;
-mod db;
-mod domain;
-mod error;
-mod metrics;
-mod outbox;
-mod queue;
-mod reconciliation;
-mod reports;
-mod resilience;
+use ledger_core::{api, outbox, queue, reconciliation};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,10 +7,10 @@ use sqlx::postgres::PgPoolOptions;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
-use crate::db::LedgerRepository;
-use crate::metrics::OperationalMetrics;
-use crate::resilience::{CircuitBreaker, WriterControl};
+use ledger_core::config::Config;
+use ledger_core::db::LedgerRepository;
+use ledger_core::metrics::OperationalMetrics;
+use ledger_core::resilience::{CircuitBreaker, WriterControl};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -106,31 +94,21 @@ async fn main() -> anyhow::Result<()> {
                 None
             }
         };
-        let api_metrics = Arc::clone(&operational_metrics);
-        let api_breaker = circuit_breaker.clone();
-        let api_writer_control = writer_control.clone();
+        let api_context = api::AdminContext {
+            connection: api_connection,
+            replay_lock: Arc::new(tokio::sync::Mutex::new(())),
+            metrics: Arc::clone(&operational_metrics),
+            breaker: circuit_breaker.clone(),
+            writer_control: writer_control.clone(),
+            amqp_url: config.amqp_url.clone(),
+            exchange: config.exchange_name.clone(),
+            queue: config.queue_name.clone(),
+            dlq: config.dlq_name.clone(),
+        };
         let api_repo = repo.clone();
         let addr = config.api_addr.clone();
-        let exchange = config.exchange_name.clone();
-        let queue_name = config.queue_name.clone();
-        let dlq_name = config.dlq_name.clone();
-        let amqp_url = config.amqp_url.clone();
         tokio::spawn(async move {
-            if let Err(err) = api::run(
-                &addr,
-                token,
-                api_repo,
-                api_connection,
-                api_metrics,
-                api_breaker,
-                api_writer_control,
-                exchange,
-                queue_name,
-                dlq_name,
-                amqp_url,
-            )
-            .await
-            {
+            if let Err(err) = api::run(&addr, token, api_repo, api_context).await {
                 warn!(error = %err, "API server exited with error");
             }
         });

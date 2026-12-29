@@ -1,21 +1,10 @@
-#[path = "../config.rs"]
-mod config;
-#[path = "../commands.rs"]
-mod commands;
-#[path = "../db.rs"]
-mod db;
-#[path = "../domain.rs"]
-mod domain;
-#[path = "../error.rs"]
-mod error;
-
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
 
-use crate::config::Config;
-use crate::db::LedgerRepository;
-use crate::domain::{
+use ledger_core::config::Config;
+use ledger_core::db::LedgerRepository;
+use ledger_core::domain::{
     CreateAccountCmd, EntryInput, PostFxTransactionCmd, PostTransactionCmd,
     ReverseTransactionCmd,
 };

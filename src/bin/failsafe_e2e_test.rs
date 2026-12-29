@@ -1,32 +1,16 @@
-#[path = "../commands.rs"]
-mod commands;
-#[path = "../config.rs"]
-mod config;
-#[path = "../db.rs"]
-mod db;
-#[path = "../domain.rs"]
-mod domain;
-#[path = "../error.rs"]
-mod error;
-#[path = "../reconciliation.rs"]
-mod reconciliation;
-#[path = "../reports.rs"]
-mod reports;
-#[path = "../resilience.rs"]
-mod resilience;
-
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::commands::{CommandEnvelope, ParsedCommand};
-use crate::config::Config;
-use crate::db::LedgerRepository;
-use crate::domain::{CreateAccountCmd, EntryInput, LedgerCommand, PostTransactionCmd};
-use crate::error::LedgerError;
-use crate::resilience::WriterControl;
+use ledger_core::commands::{self, CommandEnvelope, ParsedCommand};
+use ledger_core::config::Config;
+use ledger_core::db::LedgerRepository;
+use ledger_core::domain::{CreateAccountCmd, EntryInput, LedgerCommand, PostTransactionCmd};
+use ledger_core::error::LedgerError;
+use ledger_core::reconciliation;
+use ledger_core::resilience::WriterControl;
 
 fn parsed_envelope(envelope: &CommandEnvelope) -> anyhow::Result<ParsedCommand> {
     Ok(commands::parse_command(&serde_json::to_vec(envelope)?)?)

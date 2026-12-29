@@ -1,26 +1,15 @@
-#[path = "../commands.rs"]
-mod commands;
-#[path = "../config.rs"]
-mod config;
-#[path = "../db.rs"]
-mod db;
-#[path = "../domain.rs"]
-mod domain;
-#[path = "../error.rs"]
-mod error;
-
 use std::time::Duration;
 
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use uuid::Uuid;
 
-use crate::config::Config;
-use crate::db::LedgerRepository;
-use crate::domain::{
+use ledger_core::config::Config;
+use ledger_core::db::LedgerRepository;
+use ledger_core::domain::{
     CreateAccountCmd, EntryInput, HoldFundsCmd, PostFxTransactionCmd, PostTransactionCmd,
     RevalueFxTransactionCmd, ReverseTransactionCmd,
 };
-use crate::error::LedgerError;
+use ledger_core::error::LedgerError;
 
 fn transaction(key: String, entries: Vec<EntryInput>) -> PostTransactionCmd {
     PostTransactionCmd {
@@ -145,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
         vec![entry(a.clone(), -10), entry(b.clone(), 10)],
     );
     let first = repo
-        .post_transactions_batch(&[batch.clone()])
+        .post_transactions_batch(std::slice::from_ref(&batch))
         .await?
         .into_iter()
         .next()

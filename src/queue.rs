@@ -221,7 +221,7 @@ async fn nack(delivery: &Delivery, requeue: bool) -> Result<(), LedgerError> {
     Ok(())
 }
 
-pub(crate) async fn setup_topology(channel: &Channel, config: &Config) -> Result<(), lapin::Error> {
+pub async fn setup_topology(channel: &Channel, config: &Config) -> Result<(), lapin::Error> {
     channel
         .exchange_declare(
             &config.exchange_name,

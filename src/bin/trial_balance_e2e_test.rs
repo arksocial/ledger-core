@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         .acquire_timeout(Duration::from_secs(5))
         .connect(&config.database_url)
         .await?;
-    let repo = LedgerRepository::new(pool.clone());
+    let repo = LedgerRepository::new_unfenced(pool.clone());
     repo.run_migrations().await?;
     let baseline = reports::trial_balance(&pool, "XXX").await?;
     anyhow::ensure!(

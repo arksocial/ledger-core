@@ -4,7 +4,7 @@
 
 `ledger-core` is a minimalist **double-entry ledger engine** written in Rust. It is a core accounting service, not a full banking application, REST API, or UI.
 
-API commands are persisted in a PostgreSQL transactional outbox before RabbitMQ publication. A single-writer Rust engine consumes them and atomically persists ledger mutations and command receipts.
+API commands are persisted in a PostgreSQL transactional outbox before RabbitMQ publication. A database-elected, fenced single-writer Rust engine consumes them and atomically persists ledger mutations and command receipts.
 
 ## Architecture
 
@@ -14,6 +14,8 @@ API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> Postgr
 
 - The engine runs database migrations at startup.
 - The default RabbitMQ prefetch is `1`, preserving strict sequential processing.
+- The singleton `writer_leadership` row elects one lease holder across processes. Fenced write transactions revalidate that owner and lease when they start and again immediately before commit while holding the row lock; takeovers advance the fencing token.
+- `LedgerRepository::new` enables fencing by default. `new_unfenced` is reserved for isolated tests and benchmarks and bypasses leader election; it is not a production writer mode. Drain old unfenced consumers before upgrading, and keep isolated unfenced workloads on a separate database with no active engine.
 - Durable consumer deliveries execute one command per database transaction with receipt tracking.
 - The repository batch API remains available for benchmarks and direct callers; it is not required by the durable consumer path.
 
@@ -72,6 +74,7 @@ The schema has six main tables:
 - `fx_rates`: time-stamped exchange rates by base/quote currency, source, and effective time.
 - `transaction_reversals`: one-to-one mapping between an original transaction and its reversal, enforced by a primary-key constraint.
 - `fund_holds`: idempotent fund reservations with held/released states and payload hash for new records.
+- `writer_leadership`: singleton owner, fencing token, lease expiry, and heartbeat used for cross-process writer exclusion.
 
 Deferred database triggers also require every transaction to have entries and each transaction/currency group to sum to zero, including direct entry inserts in later transactions.
 
@@ -92,6 +95,7 @@ Important invariants:
 - API commands without an explicit identity receive a deterministic UUID derived from the payload hash; nil command and header IDs are rejected.
 - Transient database and infrastructure errors use persistent retry counts, exponential backoff, and bounded requeue attempts before DLQ routing.
 - Invalid JSON messages are sent to the DLQ.
+- Writer leadership loss requeues the current delivery and returns the consumer to election; an expired owner cannot mutate ledger or retry state without explicitly reacquiring leadership.
 - The direct repository batch API isolates invalid commands without rolling back valid commands; the durable consumer uses atomic per-command execution.
 
 ## Observability and DLQ administration
@@ -139,18 +143,19 @@ Important variables:
 - `OUTBOX_POLL_MS`, `OUTBOX_BATCH_SIZE` — outbox relay polling and batch bounds
 - `MAX_RETRIES`, `RETRY_BACKOFF_MS` — transient retry limit and backoff base
 - `CIRCUIT_BREAKER_THRESHOLD`, `CIRCUIT_BREAKER_RESET_MS` — infrastructure failure protection
+- `WRITER_LEASE_MS`, `WRITER_HEARTBEAT_MS` — database writer lease and renewal interval; heartbeat must be positive and shorter than the lease
 - `RECONCILIATION_ENABLED`, `RECONCILIATION_INTERVAL_MS` — scheduled drift checks
 
 ## Project Structure
 
-- `src/main.rs` — application startup, migrations, API startup, and shutdown
+- `src/main.rs` — application startup, migrations, fenced repository construction, API startup, and shutdown
 - `src/api.rs` — authenticated loopback-only HTTP command, query, metrics, and DLQ administration API
 - `src/admin.rs` — queue metrics and confirmed DLQ replay
 - `src/config.rs` — environment configuration
 - `src/domain.rs` — command types, validation, FX expansion, and unit tests
 - `src/commands.rs` — durable command envelopes, identity hashing, and outcome types
-- `src/db.rs` — PostgreSQL repository, transaction-scoped command execution, outbox, receipts, and retries
-- `src/queue.rs` — RabbitMQ topology, reconnecting single-writer consumer, retry, and circuit-breaker flow
+- `src/db.rs` — PostgreSQL repository, leadership/fencing, transaction-scoped command execution, outbox, receipts, and retries
+- `src/queue.rs` — RabbitMQ topology, election loop, reconnecting fenced writer, retry, and circuit-breaker flow
 - `src/outbox.rs` — confirmed transactional-outbox relay
 - `src/resilience.rs` — circuit breaker and writer pause controls
 - `src/reconciliation.rs` — scheduled drift checks and writer pause
@@ -168,12 +173,13 @@ Important variables:
 
 - `bench_loans` — measures sequential versus batched loan-repayment processing and runs audit checks.
 - `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
-- `bench_e2e_rmq` — publishes mixed commands to RabbitMQ for end-to-end testing with a running engine.
+- `bench_e2e_rmq` — publishes account setup, seed data, and mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
 - `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.
 - `idempotency_e2e_test` — verifies account-configuration conflicts and payload binding for regular, batch, hold, FX, revaluation, and reversal commands.
+- `writer_fencing_e2e_test` — verifies leader election, lease expiry, stale-writer fencing, token growth, release/reacquisition, and simultaneous startup.
 - `trial_balance_e2e_test` — verifies trial-balance reconciliation, currency filtering, holds, drift detection, report indexes, and snapshot isolation.
 - `bench_trial_balance` — measures trial-balance latency over a bounded transaction workload; defaults to 1,000 transactions and caps automatic runs at 100,000.
 

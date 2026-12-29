@@ -40,6 +40,12 @@ pub enum LedgerError {
     #[error("transient error: {0}")]
     Transient(String),
 
+    #[error("writer leadership is held by another instance")]
+    WriterNotLeader,
+
+    #[error("writer leadership was lost or fenced")]
+    WriterFenced,
+
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
@@ -51,6 +57,10 @@ pub enum LedgerError {
 }
 
 impl LedgerError {
+    pub fn is_writer_leadership(&self) -> bool {
+        matches!(self, Self::WriterNotLeader | Self::WriterFenced)
+    }
+
     /// Distinguishes permanent business/validation errors (send to DLQ)
     /// from transient infrastructure errors (requeue/retry).
     pub fn is_permanent(&self) -> bool {

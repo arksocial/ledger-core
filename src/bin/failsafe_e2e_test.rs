@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
         .acquire_timeout(Duration::from_secs(5))
         .connect(&config.database_url)
         .await?;
-    let repo = LedgerRepository::new(pool.clone());
+    let repo = LedgerRepository::new_unfenced(pool.clone());
     repo.run_migrations().await?;
 
     let run_id = Uuid::now_v7().simple().to_string();
@@ -240,7 +240,7 @@ async fn main() -> anyhow::Result<()> {
     let unavailable_pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(100))
         .connect_lazy("postgres://ledger:ledger@127.0.0.1:1/invalid")?;
-    let unavailable_repo = LedgerRepository::new(unavailable_pool);
+    let unavailable_repo = LedgerRepository::new_unfenced(unavailable_pool);
     let unavailable_control = WriterControl::default();
     let unavailable_result = reconciliation::check_once(&unavailable_repo, &unavailable_control).await;
     anyhow::ensure!(unavailable_result.is_err(), "unavailable reconciliation should fail");

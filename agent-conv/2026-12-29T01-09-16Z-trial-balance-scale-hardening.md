@@ -36,4 +36,4 @@ Harden draft PR #7 using consistent queries and report indexes for large dataset
 
 ## Final response summary
 
-PR #7 now includes consistent report snapshots, report indexes, timeouts, consistency checks, and a bounded scale benchmark. The update is verified and ready to push to the existing PR.
+PR #7 now includes consistent report snapshots, report indexes, timeouts, consistency checks, and a bounded scale benchmark. Hardening commit `674e118` was pushed to the existing draft PR at https://github.com/arksocial/ledger-core/pull/7.

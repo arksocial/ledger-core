@@ -7,8 +7,8 @@ The recovery drill is intentionally local-only. It refuses non-loopback database
 ## Prerequisites
 
 - PostgreSQL client tools: `pg_dump`, `pg_restore`, and `psql`.
-- A local source database and a second local database URL for the restore target.
-- A unique, simple database name for the new restore target.
+- A local source database and a second local database URL for the restore target on the same loopback PostgreSQL server.
+- A unique, simple database name for the new restore target; the restore URL path must match `RESTORE_DATABASE_NAME`.
 
 Set the connection variables in your local environment without committing them:
 
@@ -19,7 +19,7 @@ export RESTORE_DATABASE_NAME='ledger_recovery'
 export RECOVERY_DRILL_CONFIRM='I_UNDERSTAND_THIS_RESTORES_A_LOCAL_DATABASE'
 ```
 
-The restore database must not already exist. The script creates it with `CREATE DATABASE`, restores the custom-format dump, and verifies connectivity.
+The restore database must not already exist, and the source and target database names must differ. The script creates it with `CREATE DATABASE`, restores the custom-format dump, verifies connectivity, and runs `scripts/verify_recovery.sql` to check unbalanced entry groups, transactions without entries, currency mismatches, and account balance drift.
 
 ## Run
 

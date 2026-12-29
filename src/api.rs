@@ -14,6 +14,7 @@ use crate::admin;
 use crate::commands;
 use crate::db::LedgerRepository;
 use crate::metrics::OperationalMetrics;
+use crate::reconciliation;
 use crate::reports;
 use crate::resilience::{CircuitBreaker, WriterControl};
 
@@ -254,6 +255,12 @@ async fn route(
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     match (method, path) {
         ("POST", "/commands") => {
+            if admin_context.writer_control.is_paused() || admin_context.breaker.is_open() {
+                return Ok((
+                    503,
+                    serde_json::json!({ "error": "command intake paused" }),
+                ));
+            }
             let envelope = match commands::parse_api_command(body, idempotency_key) {
                 Ok(envelope) => envelope,
                 Err(err) => {
@@ -326,9 +333,30 @@ async fn route(
                     serde_json::json!({ "error": "resume confirmation is required" }),
                 ));
             }
-            admin_context.writer_control.resume();
-            admin_context.breaker.record_success();
-            Ok((200, serde_json::json!({ "status": "resumed" })))
+            let reconciliation = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                reconciliation::check_once(repo, &admin_context.writer_control),
+            )
+            .await;
+            match reconciliation {
+                Ok(Ok(true)) => {
+                    admin_context.writer_control.resume();
+                    admin_context.breaker.record_success();
+                    Ok((200, serde_json::json!({ "status": "resumed" })))
+                }
+                Ok(Ok(false)) => Ok((
+                    409,
+                    serde_json::json!({ "error": "reconciliation still failing" }),
+                )),
+                Ok(Err(_)) => Ok((
+                    503,
+                    serde_json::json!({ "error": "reconciliation check failed" }),
+                )),
+                Err(_) => Ok((
+                    408,
+                    serde_json::json!({ "error": "reconciliation check timeout" }),
+                )),
+            }
         }
         ("POST", "/dlq/replay") => {
             let request: ReplayRequest = match serde_json::from_slice(body) {
@@ -566,6 +594,7 @@ async fn write_response(
         401 => "Unauthorized",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };

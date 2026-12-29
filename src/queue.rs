@@ -112,7 +112,10 @@ async fn run_writer(
 
         let started = Instant::now();
         metrics.command_received();
-        let parsed = match commands::parse_command(&delivery.data) {
+        let parsed = match commands::parse_command_with_replay(
+            &delivery.data,
+            is_replay(&delivery),
+        ) {
             Ok(parsed) => parsed,
             Err(err) => {
                 metrics.invalid_payload();
@@ -164,6 +167,17 @@ async fn run_writer(
             }
         }
     }
+}
+
+fn is_replay(delivery: &Delivery) -> bool {
+    matches!(
+        delivery
+            .properties
+            .headers()
+            .as_ref()
+            .and_then(|headers| headers.inner().get("x-ledger-replay")),
+        Some(AMQPValue::Boolean(true))
+    )
 }
 
 fn log_execution(command_id: Uuid, command_type: &str, execution: &CommandExecution) {

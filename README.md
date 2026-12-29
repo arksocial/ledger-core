@@ -171,7 +171,7 @@ Replay uses isolated admin channels, serialized replay requests, mandatory routi
 
 ### Durable command flow and failsafes
 
-`POST /commands` accepts the existing command JSON and optionally an `Idempotency-Key` UUID header. It also accepts an envelope with an explicit identity:
+`POST /commands` accepts the existing command JSON and optionally an `Idempotency-Key` UUID header. Without an explicit ID, the API derives a deterministic UUID from the command payload hash so retries without the header remain idempotent. Nil UUIDs are rejected. The API also accepts an envelope with an explicit non-nil identity:
 
 ```json
 {
@@ -184,9 +184,9 @@ Replay uses isolated admin channels, serialized replay requests, mandatory routi
 }
 ```
 
-The API stores the envelope in `command_outbox` before returning `202`. The relay publishes with broker confirmation and mandatory routing, then marks the row `sent`. A crash after publish can cause a duplicate delivery, but the command ID and payload hash make processing idempotent. Reusing an ID with a different payload is rejected.
+The API stores the envelope in `command_outbox` before returning `202`. The relay publishes with broker confirmation and mandatory routing, then marks the row `sent`. A crash after publish can cause a duplicate delivery, but the command ID and payload hash make processing idempotent. Reusing an ID with a different payload is rejected. Ordinary duplicate requests return the original receipt; a confirmed DLQ replay adds `x-ledger-replay: true` so a permanently failed command can be retried after correcting its cause.
 
-The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Reconciliation checks pause the writer on drift or timeout. Use the confirmed `/failsafe/resume` endpoint only after resolving the cause.
+The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Reconciliation query or report errors also pause the writer. While the writer is paused or the circuit is open, `POST /commands` returns `503` and the outbox relay stops publishing to provide backpressure. The confirmed `/failsafe/resume` endpoint performs a fresh reconciliation with a 30-second timeout and resumes only on a clean result.
 
 ### Operational metrics
 

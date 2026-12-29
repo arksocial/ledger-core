@@ -86,6 +86,8 @@ Important invariants:
 ## Error Handling
 
 - Permanent validation and business errors preserve a permanent receipt and are nacked without requeue, routing messages to the DLQ.
+- Ordinary duplicate commands return the stored receipt. A confirmed DLQ replay adds `x-ledger-replay: true`, allowing a permanently failed command to be retried after its cause is fixed.
+- API commands without an explicit identity receive a deterministic UUID derived from the payload hash; nil command and header IDs are rejected.
 - Transient database and infrastructure errors use persistent retry counts, exponential backoff, and bounded requeue attempts before DLQ routing.
 - Invalid JSON messages are sent to the DLQ.
 - The direct repository batch API isolates invalid commands without rolling back valid commands; the durable consumer uses atomic per-command execution.
@@ -97,8 +99,9 @@ Important invariants:
 - `error_rate` is failed divided by received attempts; processing latency reports count, total, average, and maximum milliseconds.
 - Metrics are process-local, count transient retries as separate attempts, and contain no command payloads or secrets.
 - The top-level `failsafe` object reports writer pause and circuit-breaker state.
-- Reconciliation checks pause the writer on drift or report timeout; confirmed `/failsafe/resume` requests resume only after operator review.
+- Reconciliation drift, query errors, or report timeouts pause the writer; confirmed `/failsafe/resume` requests perform a fresh reconciliation with a 30-second timeout and resume only on a clean result.
 - `POST /failsafe/resume` requires `{"confirm":true}` and remains authenticated and loopback-only.
+- While the writer is paused or the circuit breaker is open, `POST /commands` returns `503` and the outbox relay stops publishing.
 - `POST /dlq/replay` requires `{"confirm":true}` and optionally accepts `limit` (maximum 100 messages per request).
 - Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages.
 - Replay requests time out after 30 seconds; queue topology is initialized before the API starts.

@@ -255,10 +255,16 @@ impl LedgerRepository {
                     )
                     .await;
                 }
-                "failed_permanent" => {
+                "failed_permanent" if !parsed.replay => {
                     let error: String = row.get("error");
                     let _ = tx.rollback().await;
                     return Err(LedgerError::Validation(error));
+                }
+                "failed_permanent" => {
+                    sqlx::query("DELETE FROM command_receipts WHERE command_id = $1")
+                        .bind(envelope.command_id)
+                        .execute(&mut *tx)
+                        .await?;
                 }
                 _ => {
                     let _ = tx.rollback().await;

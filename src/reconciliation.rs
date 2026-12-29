@@ -11,16 +11,26 @@ pub async fn run(repo: LedgerRepository, control: WriterControl, interval: Durat
     loop {
         tokio::time::sleep(interval).await;
         if let Err(err) = check_once(&repo, &control).await {
-            warn!(error = %err, "reconciliation check failed");
+            control.pause();
+            warn!(error = %err, "reconciliation check failed; writer paused");
         }
     }
 }
 
-pub async fn check_once(repo: &LedgerRepository, control: &WriterControl) -> anyhow::Result<()> {
+pub async fn check_once(repo: &LedgerRepository, control: &WriterControl) -> anyhow::Result<bool> {
+    let result = check_once_inner(repo, control).await;
+    if result.is_err() {
+        control.pause();
+    }
+    result
+}
+
+async fn check_once_inner(repo: &LedgerRepository, control: &WriterControl) -> anyhow::Result<bool> {
     let rows =
         sqlx::query("SELECT DISTINCT currency::text AS currency FROM accounts ORDER BY currency")
             .fetch_all(repo.pool())
             .await?;
+    let mut clean = true;
     for row in rows {
         let currency: String = row.get("currency");
         let report = match tokio::time::timeout(
@@ -33,13 +43,15 @@ pub async fn check_once(repo: &LedgerRepository, control: &WriterControl) -> any
             Err(_) => {
                 control.pause();
                 error!(currency = %currency, "reconciliation timed out; writer paused");
+                clean = false;
                 continue;
             }
         };
         if !report.reconciled {
             control.pause();
             error!(currency = %currency, "reconciliation drift detected; writer paused");
+            clean = false;
         }
     }
-    Ok(())
+    Ok(clean)
 }

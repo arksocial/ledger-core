@@ -14,6 +14,7 @@ pub struct ParsedCommand {
     pub envelope: CommandEnvelope,
     pub payload_hash: Uuid,
     pub durable: bool,
+    pub replay: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,15 +57,23 @@ pub fn parse_api_command(
     idempotency_key: Option<&str>,
 ) -> Result<CommandEnvelope, String> {
     if let Ok(envelope) = serde_json::from_slice::<CommandEnvelope>(payload) {
+        if envelope.command_id.is_nil() {
+            return Err("command_id must be a non-nil UUID".to_string());
+        }
         return Ok(envelope);
     }
 
     let command: LedgerCommand = serde_json::from_slice(payload).map_err(|err| err.to_string())?;
     let command_id = match idempotency_key {
         Some(key) => {
-            Uuid::parse_str(key).map_err(|_| "Idempotency-Key must be a UUID".to_string())?
+            let id = Uuid::parse_str(key)
+                .map_err(|_| "Idempotency-Key must be a UUID".to_string())?;
+            if id.is_nil() {
+                return Err("Idempotency-Key must be a non-nil UUID".to_string());
+            }
+            id
         }
-        None => Uuid::now_v7(),
+        None => command_hash(&command).map_err(|err| err.to_string())?,
     };
     Ok(CommandEnvelope {
         command_id,
@@ -73,11 +82,23 @@ pub fn parse_api_command(
 }
 
 pub fn parse_command(payload: &[u8]) -> Result<ParsedCommand, serde_json::Error> {
+    parse_command_with_replay(payload, false)
+}
+
+pub fn parse_command_with_replay(
+    payload: &[u8],
+    replay: bool,
+) -> Result<ParsedCommand, serde_json::Error> {
     let message: CommandMessage = serde_json::from_slice(payload)?;
     let (mut envelope, durable) = match message {
         CommandMessage::Envelope(envelope) => (envelope, true),
         CommandMessage::Legacy(command) => (CommandEnvelope::new(command), false),
     };
+    if durable && envelope.command_id.is_nil() {
+        return Err(<serde_json::Error as serde::de::Error>::custom(
+            "command_id must be a non-nil UUID",
+        ));
+    }
     let payload_hash = command_hash(&envelope.command)?;
     if !durable {
         envelope.command_id = payload_hash;
@@ -86,6 +107,7 @@ pub fn parse_command(payload: &[u8]) -> Result<ParsedCommand, serde_json::Error>
         envelope,
         payload_hash,
         durable,
+        replay,
     })
 }
 
@@ -143,5 +165,34 @@ mod tests {
             parse_api_command(CREATE_ACCOUNT.as_bytes(), Some(&key.to_string())).unwrap();
 
         assert_eq!(envelope.command_id, key);
+    }
+
+    #[test]
+    fn api_defaults_to_a_deterministic_identity() {
+        let first = parse_api_command(CREATE_ACCOUNT.as_bytes(), None).unwrap();
+        let second = parse_api_command(CREATE_ACCOUNT.as_bytes(), None).unwrap();
+
+        assert_eq!(first.command_id, second.command_id);
+    }
+
+    #[test]
+    fn api_rejects_nil_identities() {
+        let envelope = CommandEnvelope {
+            command_id: Uuid::nil(),
+            command: serde_json::from_str(CREATE_ACCOUNT).unwrap(),
+        };
+        let payload = serde_json::to_vec(&envelope).unwrap();
+
+        assert!(parse_api_command(&payload, None).is_err());
+        assert!(parse_command(&payload).is_err());
+        assert!(parse_api_command(CREATE_ACCOUNT.as_bytes(), Some(&Uuid::nil().to_string())).is_err());
+    }
+
+    #[test]
+    fn replay_is_explicit() {
+        let parsed = parse_command_with_replay(CREATE_ACCOUNT.as_bytes(), true).unwrap();
+
+        assert!(parsed.replay);
+        assert!(!parse_command(CREATE_ACCOUNT.as_bytes()).unwrap().replay);
     }
 }

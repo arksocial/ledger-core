@@ -3,7 +3,7 @@ use lapin::{
         BasicAckOptions, BasicGetOptions, BasicNackOptions, BasicPublishOptions,
         QueueDeclareOptions,
     },
-    types::FieldTable,
+    types::{AMQPValue, FieldTable},
     Channel,
 };
 use serde::Serialize;
@@ -89,6 +89,9 @@ where
             break;
         };
 
+        let mut headers = message.properties.headers().clone().unwrap_or_default();
+        headers.insert("x-ledger-replay".into(), AMQPValue::Boolean(true));
+        let properties = message.properties.clone().with_headers(headers);
         let confirmation = match channel
             .basic_publish(
                 exchange,
@@ -98,7 +101,7 @@ where
                     ..Default::default()
                 },
                 &message.data,
-                message.properties.clone(),
+                properties,
             )
             .await
         {

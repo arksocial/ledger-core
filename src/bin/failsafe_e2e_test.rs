@@ -176,6 +176,53 @@ async fn main() -> anyhow::Result<()> {
         "failed command wrote a transaction"
     );
 
+    let missing_account = format!("failsafe:missing:{run_id}");
+    let retry_key = format!("failsafe:retry:{run_id}");
+    let retry_envelope = CommandEnvelope {
+        command_id: Uuid::now_v7(),
+        command: LedgerCommand::PostTransaction(PostTransactionCmd {
+            idempotency_key: retry_key.clone(),
+            currency: "ZZZ".into(),
+            description: String::new(),
+            metadata: serde_json::json!({}),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: account_a.clone(),
+                    amount: 100,
+                },
+                EntryInput {
+                    account_code: missing_account.clone(),
+                    amount: -100,
+                },
+            ],
+        }),
+    };
+    let retry_parsed = parsed_envelope(&retry_envelope)?;
+    let retry_error = repo
+        .execute_command(&retry_parsed)
+        .await
+        .expect_err("missing account should fail permanently");
+    anyhow::ensure!(retry_error.is_permanent(), "missing account should be permanent");
+    repo.create_account(&CreateAccountCmd {
+        code: missing_account,
+        currency: "ZZZ".into(),
+        allow_negative: true,
+    })
+    .await?;
+    let mut replay_parsed = retry_parsed.clone();
+    replay_parsed.replay = true;
+    repo.execute_command(&replay_parsed).await?;
+    let duplicate = repo.execute_command(&retry_parsed).await?;
+    anyhow::ensure!(duplicate.replayed, "successful receipt should deduplicate later deliveries");
+    let retry_transaction_count: i64 =
+        sqlx::query("SELECT COUNT(*) AS count FROM transactions WHERE idempotency_key = $1")
+            .bind(&retry_key)
+            .fetch_one(&pool)
+            .await?
+            .get("count");
+    anyhow::ensure!(retry_transaction_count == 1, "replay should commit exactly one transaction");
+
     let attempt_id = Uuid::now_v7();
     let transient = LedgerError::Transient("test retry".into());
     anyhow::ensure!(
@@ -197,7 +244,8 @@ async fn main() -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
     let control = WriterControl::default();
-    reconciliation::check_once(&repo, &control).await?;
+    let clean = reconciliation::check_once(&repo, &control).await?;
+    anyhow::ensure!(!clean, "drift should make reconciliation unclean");
     anyhow::ensure!(control.is_paused(), "drift should pause the writer");
     sqlx::query("UPDATE accounts SET balance = balance - 1 WHERE code = $1")
         .bind(&account_a)
@@ -205,10 +253,24 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     control.resume();
 
+    let unavailable_pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://ledger:ledger@127.0.0.1:1/invalid")?;
+    let unavailable_repo = LedgerRepository::new(unavailable_pool);
+    let unavailable_control = WriterControl::default();
+    let unavailable_result = reconciliation::check_once(&unavailable_repo, &unavailable_control).await;
+    anyhow::ensure!(unavailable_result.is_err(), "unavailable reconciliation should fail");
+    anyhow::ensure!(
+        unavailable_control.is_paused(),
+        "failed reconciliation must pause the writer"
+    );
+
     println!("outbox_idempotency=ok");
     println!("receipt_replay=ok");
     println!("permanent_receipt=ok");
+    println!("permanent_replay=ok");
     println!("retry_attempts=ok");
     println!("reconciliation_pause=ok");
+    println!("reconciliation_fail_closed=ok");
     Ok(())
 }

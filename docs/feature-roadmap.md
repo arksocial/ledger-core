@@ -93,9 +93,10 @@ Steps:
 2. Persist API commands in a transactional outbox with confirmed relay publishing.
 3. Store command receipts atomically with ledger mutations and permanent-failure outcomes.
 4. Add persistent bounded retries, backoff, reconnects, and circuit breaking.
-5. Pause the writer on reconciliation drift or timeout with confirmed operator resume.
-6. Add a guarded local backup/restore drill and recovery runbook.
-7. Add failsafe integration and outage-recovery verification.
+5. Pause the writer on reconciliation drift, query errors, or timeout with confirmed operator resume after a clean check.
+6. Backpressure API intake and outbox publication while paused or open.
+7. Add a guarded local backup/restore drill, restored-ledger verification, and recovery runbook.
+8. Add failsafe integration and outage-recovery verification.
 
 Definition of done:
 
@@ -103,8 +104,9 @@ Definition of done:
 - Permanent failures preserve receipts without partial ledger changes.
 - Transient failures have bounded retries and recoverable DLQ behavior.
 - Broker outages do not discard durable API intake.
-- Reconciliation drift pauses processing until confirmed operator resume.
-- Recovery tooling refuses non-loopback targets and requires explicit confirmation.
+- Reconciliation drift or report errors pause processing until confirmed operator resume after a clean reconciliation.
+- Paused or open-circuit states backpressure API intake and outbox publication.
+- Recovery tooling refuses non-loopback or mismatched targets, requires explicit confirmation, and verifies restored ledger invariants.
 
 ### Phase 4 — Scalability
 

@@ -59,8 +59,10 @@ async fn main() -> anyhow::Result<()> {
     let writer_control = WriterControl::default();
     let relay_config = config.clone();
     let relay_repo = repo.clone();
+    let relay_control = writer_control.clone();
+    let relay_breaker = circuit_breaker.clone();
     tokio::spawn(async move {
-        outbox::run_relay(relay_config, relay_repo).await;
+        outbox::run_relay(relay_config, relay_repo, relay_control, relay_breaker).await;
     });
     if config.reconciliation_enabled {
         let reconciliation_repo = repo.clone();

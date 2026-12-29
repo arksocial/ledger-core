@@ -9,17 +9,32 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::db::LedgerRepository;
 use crate::queue::setup_topology;
+use crate::resilience::{CircuitBreaker, WriterControl};
 
-pub async fn run_relay(config: Config, repo: LedgerRepository) {
+pub async fn run_relay(
+    config: Config,
+    repo: LedgerRepository,
+    control: WriterControl,
+    breaker: CircuitBreaker,
+) {
     loop {
-        if let Err(err) = run_connection(&config, &repo).await {
+        if control.is_paused() || breaker.is_open() {
+            tokio::time::sleep(Duration::from_millis(config.outbox_poll_ms.max(10))).await;
+            continue;
+        }
+        if let Err(err) = run_connection(&config, &repo, &control, &breaker).await {
             warn!(error = %err, "outbox relay disconnected; retrying");
             tokio::time::sleep(Duration::from_millis(config.outbox_poll_ms.max(10))).await;
         }
     }
 }
 
-async fn run_connection(config: &Config, repo: &LedgerRepository) -> anyhow::Result<()> {
+async fn run_connection(
+    config: &Config,
+    repo: &LedgerRepository,
+    control: &WriterControl,
+    breaker: &CircuitBreaker,
+) -> anyhow::Result<()> {
     let connection = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
     let channel = connection.create_channel().await?;
     setup_topology(&channel, config).await?;
@@ -29,6 +44,10 @@ async fn run_connection(config: &Config, repo: &LedgerRepository) -> anyhow::Res
     info!("outbox relay connected");
 
     loop {
+        if control.is_paused() || breaker.is_open() {
+            tokio::time::sleep(Duration::from_millis(config.outbox_poll_ms.max(10))).await;
+            continue;
+        }
         let records = match repo.pending_outbox(config.outbox_batch_size).await {
             Ok(records) => records,
             Err(err) => {
@@ -43,6 +62,9 @@ async fn run_connection(config: &Config, repo: &LedgerRepository) -> anyhow::Res
         }
 
         for record in records {
+            if control.is_paused() || breaker.is_open() {
+                break;
+            }
             let payload = serde_json::to_vec(&record.payload)?;
             let confirmation = channel
                 .basic_publish(

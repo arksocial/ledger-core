@@ -14,8 +14,8 @@ API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> Postgr
 
 - The engine runs database migrations at startup.
 - The default RabbitMQ prefetch is `1`, preserving strict sequential processing.
-- The singleton `writer_leadership` row elects one lease holder across processes. Fenced write transactions revalidate that owner and hold the row lock through commit; takeovers advance the fencing token.
-- `LedgerRepository::new` enables fencing by default. `new_unfenced` is reserved for isolated tests and benchmarks and bypasses leader election; it is not a production writer mode.
+- The singleton `writer_leadership` row elects one lease holder across processes. Fenced write transactions revalidate that owner and lease when they start and again immediately before commit while holding the row lock; takeovers advance the fencing token.
+- `LedgerRepository::new` enables fencing by default. `new_unfenced` is reserved for isolated tests and benchmarks and bypasses leader election; it is not a production writer mode. Drain old unfenced consumers before upgrading, and keep isolated unfenced workloads on a separate database with no active engine.
 - Durable consumer deliveries execute one command per database transaction with receipt tracking.
 - The repository batch API remains available for benchmarks and direct callers; it is not required by the durable consumer path.
 
@@ -173,7 +173,7 @@ Important variables:
 
 - `bench_loans` — measures sequential versus batched loan-repayment processing and runs audit checks.
 - `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
-- `bench_e2e_rmq` — publishes mixed commands to RabbitMQ for end-to-end testing with a running engine.
+- `bench_e2e_rmq` — publishes account setup, seed data, and mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.

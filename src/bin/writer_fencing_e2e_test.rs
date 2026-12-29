@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use ledger_core::config::Config;
 use ledger_core::db::LedgerRepository;
-use ledger_core::domain::CreateAccountCmd;
+use ledger_core::domain::{CreateAccountCmd, EntryInput, PostTransactionCmd};
 use ledger_core::error::LedgerError;
 
 fn account(code: String) -> CreateAccountCmd {
@@ -33,6 +33,26 @@ async fn expire_lease(pool: &PgPool, owner: Uuid) -> anyhow::Result<()> {
     .await?;
     anyhow::ensure!(updated.rows_affected() == 1, "leadership row was not found");
     Ok(())
+}
+
+async fn wait_for_leadership_lock(pool: &PgPool) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        match sqlx::query(
+            "SELECT singleton FROM writer_leadership WHERE singleton = 1 FOR UPDATE NOWAIT",
+        )
+        .execute(pool)
+        .await
+        {
+            Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "writer did not hold the leadership row lock"
+    ))
 }
 
 #[tokio::main]
@@ -163,6 +183,56 @@ async fn main() -> anyhow::Result<()> {
     }
     leaders[0].release_writer_leadership().await?;
     println!("simultaneous_startup=ok");
+
+    let commit_a = format!("fencing:commit:a:{run_id}");
+    let commit_b = format!("fencing:commit:b:{run_id}");
+    for code in [&commit_a, &commit_b] {
+        repo.create_account(&account(code.clone())).await?;
+    }
+    let commit_writer = LedgerRepository::new_fenced(pool.clone(), Duration::from_secs(5));
+    commit_writer.acquire_writer_leadership().await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("SELECT id FROM accounts WHERE code = $1 FOR UPDATE")
+        .bind(&commit_a)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let commit_key = format!("fencing:commit:tx:{run_id}");
+    let command = PostTransactionCmd {
+        idempotency_key: commit_key.clone(),
+        currency: "USD".into(),
+        description: String::new(),
+        metadata: serde_json::json!({}),
+        expires_at: None,
+        entries: vec![
+            EntryInput {
+                account_code: commit_a.clone(),
+                amount: 100,
+            },
+            EntryInput {
+                account_code: commit_b.clone(),
+                amount: -100,
+            },
+        ],
+    };
+    let task_writer = commit_writer.clone();
+    let task = tokio::spawn(async move { task_writer.post_transaction(&command).await });
+    wait_for_leadership_lock(&pool).await?;
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    blocker.commit().await?;
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await??;
+    commit_writer.release_writer_leadership().await?;
+    let error = result.expect_err("an expired write must not commit");
+    anyhow::ensure!(
+        matches!(error, LedgerError::WriterFenced),
+        "unexpected commit-time fencing error: {error}"
+    );
+    let committed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE idempotency_key = $1")
+            .bind(&commit_key)
+            .fetch_one(&pool)
+            .await?;
+    anyhow::ensure!(committed == 0, "expired write committed a transaction");
+    println!("commit_time_lease_expiry=ok");
     println!("writer_fencing_e2e_test=ok");
 
     Ok(())

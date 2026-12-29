@@ -195,6 +195,37 @@ impl LedgerRepository {
         Ok(tx)
     }
 
+    async fn commit_write_transaction(
+        &self,
+        mut tx: Transaction<'_, Postgres>,
+    ) -> Result<(), LedgerError> {
+        if let Some(writer) = self.writer.clone() {
+            if let Err(err) = self.ensure_writer_leadership(&mut tx, &writer, false).await {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn finish_write_transaction<T>(
+        &self,
+        tx: Transaction<'_, Postgres>,
+        result: Result<T, LedgerError>,
+    ) -> Result<T, LedgerError> {
+        match result {
+            Ok(value) => {
+                self.commit_write_transaction(tx).await?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
     async fn ensure_writer_leadership(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -366,7 +397,7 @@ impl LedgerRepository {
             count.max(0) as u32
         })
         .map_err(LedgerError::from);
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     pub async fn clear_command_attempt(&self, command_id: Uuid) -> Result<(), LedgerError> {
@@ -377,7 +408,7 @@ impl LedgerRepository {
             .await
             .map(|_| ())
             .map_err(LedgerError::from);
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     pub async fn execute_command(
@@ -411,14 +442,15 @@ impl LedgerRepository {
                 "succeeded" => {
                     let result: serde_json::Value = row.get("result");
                     let outcome: CommandOutcome = serde_json::from_value(result)?;
-                    return finish_transaction(
-                        tx,
-                        Ok(CommandExecution {
-                            outcome,
-                            replayed: true,
-                        }),
-                    )
-                    .await;
+                    return self
+                        .finish_write_transaction(
+                            tx,
+                            Ok(CommandExecution {
+                                outcome,
+                                replayed: true,
+                            }),
+                        )
+                        .await;
                 }
                 "failed_permanent" if !parsed.replay => {
                     let error: String = row.get("error");
@@ -479,7 +511,7 @@ impl LedgerRepository {
                 sqlx::query("RELEASE SAVEPOINT ledger_command")
                     .execute(&mut *tx)
                     .await?;
-                finish_transaction(tx, Ok(CommandExecution { outcome, replayed })).await
+                self.finish_write_transaction(tx, Ok(CommandExecution { outcome, replayed })).await
             }
             Err(err) => {
                 sqlx::query("ROLLBACK TO SAVEPOINT ledger_command")
@@ -504,7 +536,7 @@ impl LedgerRepository {
                     sqlx::query("RELEASE SAVEPOINT ledger_command")
                         .execute(&mut *tx)
                         .await?;
-                    tx.commit().await?;
+                    self.commit_write_transaction(tx).await?;
                     Err(err)
                 } else {
                     let _ = tx.rollback().await;
@@ -560,7 +592,7 @@ impl LedgerRepository {
     pub async fn create_account(&self, cmd: &CreateAccountCmd) -> Result<Uuid, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.create_account_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn create_account_tx(
@@ -617,7 +649,7 @@ impl LedgerRepository {
     pub async fn set_fx_rate(&self, cmd: &SetFxRateCmd) -> Result<Uuid, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.set_fx_rate_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn set_fx_rate_tx(
@@ -652,7 +684,7 @@ impl LedgerRepository {
     pub async fn hold_funds(&self, cmd: &HoldFundsCmd) -> Result<Uuid, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.hold_funds_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn hold_funds_tx(
@@ -738,7 +770,7 @@ impl LedgerRepository {
     pub async fn release_hold(&self, cmd: &ReleaseHoldCmd) -> Result<(), LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.release_hold_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn release_hold_tx(
@@ -792,7 +824,7 @@ impl LedgerRepository {
     pub async fn set_account_status(&self, cmd: &SetAccountStatusCmd) -> Result<(), LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.set_account_status_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn set_account_status_tx(
@@ -855,7 +887,7 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.post_transaction_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn post_transaction_tx(
@@ -1008,7 +1040,7 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.post_fx_transaction_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn post_fx_transaction_tx(
@@ -1209,7 +1241,7 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.revalue_fx_transaction_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn revalue_fx_transaction_tx(
@@ -1362,7 +1394,7 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.reverse_transaction_tx(&mut tx, cmd).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn reverse_transaction_tx(
@@ -1609,7 +1641,7 @@ impl LedgerRepository {
         }
         let mut tx = self.begin_write_tx().await?;
         let result = self.post_transactions_batch_tx(&mut tx, cmds).await;
-        finish_transaction(tx, result).await
+        self.finish_write_transaction(tx, result).await
     }
 
     async fn post_transactions_batch_tx(

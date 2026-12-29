@@ -58,6 +58,21 @@ async fn wait_for_rate(pool: &PgPool, source: &str) -> anyhow::Result<()> {
     Err(anyhow::anyhow!("FX rate not found for source: {source}"))
 }
 
+async fn wait_for_account(pool: &PgPool, account_code: &str) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        let id: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM accounts WHERE code = $1")
+                .bind(account_code)
+                .fetch_optional(pool)
+                .await?;
+        if id.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(anyhow::anyhow!("account not found: {account_code}"))
+}
+
 async fn balance(pool: &PgPool, account_code: &str) -> anyhow::Result<i64> {
     Ok(
         sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
@@ -85,8 +100,8 @@ async fn main() -> anyhow::Result<()> {
         .acquire_timeout(Duration::from_secs(5))
         .connect(&config.database_url)
         .await?;
-    let repo = LedgerRepository::new_unfenced(pool.clone());
-    repo.run_migrations().await?;
+    let migration_repo = LedgerRepository::new(pool.clone());
+    migration_repo.run_migrations().await?;
 
     let run_id = uuid::Uuid::now_v7().simple().to_string();
     let short_id = &run_id[run_id.len() - 8..];
@@ -94,17 +109,23 @@ async fn main() -> anyhow::Result<()> {
     let to = format!("user:fx_e2e:to:{short_id}");
     let pnl = format!("asset:fx_e2e:pnl:{short_id}");
 
-    for (code, currency) in [(&from, "USD"), (&to, "IDR"), (&pnl, "IDR")] {
-        repo.create_account(&CreateAccountCmd {
-            code: code.clone(),
-            currency: currency.into(),
-            allow_negative: true,
-        })
-        .await?;
-    }
-
     let connection = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
     let channel = connection.create_channel().await?;
+
+    for (code, currency) in [(&from, "USD"), (&to, "IDR"), (&pnl, "IDR")] {
+        publish(
+            &channel,
+            &config.exchange_name,
+            &config.queue_name,
+            &LedgerCommand::CreateAccount(CreateAccountCmd {
+                code: code.clone(),
+                currency: currency.into(),
+                allow_negative: true,
+            }),
+        )
+        .await?;
+        wait_for_account(&pool, code).await?;
+    }
 
     let rate_source = format!("e2e:{short_id}");
     publish(

@@ -4,11 +4,60 @@ use chrono::Utc;
 use lapin::{
     options::BasicPublishOptions, BasicProperties, Connection, ConnectionProperties,
 };
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{postgres::PgPoolOptions, PgPool};
 
 use ledger_core::config::Config;
 use ledger_core::db::LedgerRepository;
 use ledger_core::domain::{CreateAccountCmd, EntryInput, LedgerCommand, PostTransactionCmd};
+
+async fn publish(
+    channel: &lapin::Channel,
+    exchange: &str,
+    routing_key: &str,
+    command: &LedgerCommand,
+) -> anyhow::Result<()> {
+    let payload = serde_json::to_vec(command)?;
+    channel
+        .basic_publish(
+            exchange,
+            routing_key,
+            BasicPublishOptions::default(),
+            &payload,
+            BasicProperties::default().with_delivery_mode(2),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn wait_for_account(pool: &PgPool, account_code: &str) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        let id: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM accounts WHERE code = $1")
+                .bind(account_code)
+                .fetch_optional(pool)
+                .await?;
+        if id.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(anyhow::anyhow!("account not found: {account_code}"))
+}
+
+async fn wait_for_transaction(pool: &PgPool, idempotency_key: &str) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        let id: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM transactions WHERE idempotency_key = $1")
+                .bind(idempotency_key)
+                .fetch_optional(pool)
+                .await?;
+        if id.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(anyhow::anyhow!("transaction not found: {idempotency_key}"))
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,8 +77,11 @@ async fn main() -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await?;
 
-    let repo = LedgerRepository::new_unfenced(pool.clone());
-    repo.run_migrations().await?;
+    let migration_repo = LedgerRepository::new(pool.clone());
+    migration_repo.run_migrations().await?;
+
+    let conn = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
+    let channel = conn.create_channel().await?;
 
     let treasury = format!("cash:treasury:e2e:{short_id}");
     let borrower = format!("user:budi:e2e:{short_id}");
@@ -46,36 +98,46 @@ async fn main() -> anyhow::Result<()> {
         (&interest, true),
         (&principal, true),
     ] {
-        repo.create_account(&CreateAccountCmd {
-            code: code.clone(),
-            currency: "IDR".into(),
-            allow_negative,
-        })
+        publish(
+            &channel,
+            &config.exchange_name,
+            &config.queue_name,
+            &LedgerCommand::CreateAccount(CreateAccountCmd {
+                code: code.clone(),
+                currency: "IDR".into(),
+                allow_negative,
+            }),
+        )
         .await?;
+        wait_for_account(&pool, code).await?;
     }
 
     let total_seed = (count as i64) * 350_000;
-    repo.post_transaction(&PostTransactionCmd {
-        idempotency_key: format!("seed:e2e:{short_id}"),
-        currency: "IDR".into(),
-        description: "seed e2e borrower".into(),
-        metadata: serde_json::json!({ "bench": "e2e_rmq" }),
-        expires_at: None,
-        entries: vec![
-            EntryInput {
-                account_code: treasury.clone(),
-                amount: -total_seed,
-            },
-            EntryInput {
-                account_code: borrower.clone(),
-                amount: total_seed,
-            },
-        ],
-    })
+    let seed_key = format!("seed:e2e:{short_id}");
+    publish(
+        &channel,
+        &config.exchange_name,
+        &config.queue_name,
+        &LedgerCommand::PostTransaction(PostTransactionCmd {
+            idempotency_key: seed_key.clone(),
+            currency: "IDR".into(),
+            description: "seed e2e borrower".into(),
+            metadata: serde_json::json!({ "bench": "e2e_rmq" }),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: treasury.clone(),
+                    amount: -total_seed,
+                },
+                EntryInput {
+                    account_code: borrower.clone(),
+                    amount: total_seed,
+                },
+            ],
+        }),
+    )
     .await?;
-
-    let conn = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
-    let channel = conn.create_channel().await?;
+    wait_for_transaction(&pool, &seed_key).await?;
 
     let valid_expires_at = Utc::now() + chrono::Duration::seconds(config.tx_ttl_secs);
     let past_expires_at = Utc::now() - chrono::Duration::seconds(5);

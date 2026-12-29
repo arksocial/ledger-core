@@ -60,3 +60,21 @@ Important remaining concerns are unchanged or require separate work:
 6. Phase 4 sharding remains design-only and should not begin until its coordination, read-consistency, cutover, and rollback decisions are approved.
 
 The change is ready for draft review on `vibe/correctness-failsafe-hardening-3d6ba3`; it has not been merged.
+
+## Follow-up verification — Docker and test rerun
+
+### Request
+
+> oke run docker and postgresql then rerun the test
+
+### Actions and verification
+
+- The existing `ledger-core` Compose project was already healthy. A Compose invocation from the repository selected a different project name and conflicted with the existing container names; no existing container was removed.
+- Reused the running `ledger-postgres` and `ledger-rabbitmq` containers and removed only the empty network and volume created by the failed Compose invocation.
+- `sudo -n docker start ledger-postgres ledger-rabbitmq` — both containers remained healthy.
+- `cargo test --all-targets --quiet` — passed.
+- `cargo run --quiet --bin balance_e2e_test`, `reversal_e2e_test`, `fx_e2e_test`, `observability_e2e_test`, `trial_balance_e2e_test`, `failsafe_e2e_test`, and `idempotency_e2e_test` — all passed.
+
+### Full final response
+
+Docker, PostgreSQL, and RabbitMQ are healthy. The complete unit suite and all seven integration binaries pass against the running services. This follow-up changed no source files; it only added this verification record to PR #11.

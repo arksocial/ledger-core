@@ -15,7 +15,7 @@ Loan origination, interest calculation, repayment schedules, collateral, and oth
 | Ledger repository | Persist atomic double-entry transactions | Idempotency, deterministic locking, constraints, and immutable entries |
 | Balance manager | Manage ledger and available balances | Holds, releases, available balance, and account states |
 | FX manager | Manage currency conversion | Rates, clearing accounts, FX posting, revaluation, and P&L |
-| Observability manager | Expose operational health | Queue/DLQ metrics and confirmed DLQ replay |
+| Observability manager | Expose operational health | Queue/DLQ depths, command counters, latency, error rate, and confirmed DLQ replay |
 | Report manager | Provide read-only reconciliation | Trial-balance and drift reporting implemented in phase 1 |
 | Scaling manager | Distribute write capacity safely | Planned in phase 3 |
 
@@ -62,7 +62,7 @@ Definition of done:
 ### Phase 2 — Operational Observability
 
 **Owner:** Observability manager
-**Status:** Planned
+**Status:** Implemented in this change
 
 Steps:
 
@@ -76,7 +76,8 @@ Definition of done:
 
 - Metrics have explicit names and units.
 - Existing queue metrics remain compatible.
-- Integration tests cover counter behavior and failure cases.
+- Unit, RabbitMQ integration, and authenticated API smoke checks cover counter behavior and failure cases.
+- Operational metrics expose no command payloads or secrets.
 
 ### Phase 3 — Scalability
 

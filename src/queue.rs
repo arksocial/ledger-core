@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_lite::StreamExt;
 use lapin::{
@@ -17,6 +18,7 @@ use crate::config::Config;
 use crate::db::LedgerRepository;
 use crate::domain::{LedgerCommand, PostTransactionCmd};
 use crate::error::LedgerError;
+use crate::metrics::OperationalMetrics;
 
 const DEFAULT_FLUSH_INTERVAL_MS: u64 = 10;
 
@@ -28,7 +30,11 @@ const DEFAULT_FLUSH_INTERVAL_MS: u64 = 10;
 ///   `prefetch_count` (or `10ms` flush timer) and flushed via `post_transactions_batch`.
 /// - Permanent errors (`is_permanent()`) are rejected with `requeue = false` -> DLQ.
 /// - Transient DB/infra errors are nacked with `requeue = true` for automatic retry.
-pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Result<(), LedgerError> {
+pub async fn run_single_writer(
+    config: &Config,
+    repo: LedgerRepository,
+    metrics: Arc<OperationalMetrics>,
+) -> Result<(), LedgerError> {
     let conn = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
     let channel: Channel = conn.create_channel().await?;
 
@@ -55,7 +61,7 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
     );
 
     let flush_window = Duration::from_millis(DEFAULT_FLUSH_INTERVAL_MS);
-    let mut tx_deliveries: Vec<Delivery> = Vec::with_capacity(batch_size);
+    let mut tx_deliveries: Vec<(Delivery, Instant)> = Vec::with_capacity(batch_size);
     let mut tx_cmds: Vec<PostTransactionCmd> = Vec::with_capacity(batch_size);
 
     loop {
@@ -66,7 +72,7 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                 Ok(Some(d)) => Some(d),
                 Ok(None) => None,
                 Err(_) => {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                     continue;
                 }
             }
@@ -80,15 +86,19 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
             }
             None => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 break;
             }
         };
 
+        let started = Instant::now();
+        metrics.command_received();
         let cmd: LedgerCommand = match serde_json::from_slice(&delivery.data) {
             Ok(c) => c,
             Err(err) => {
+                metrics.invalid_payload();
+                metrics.command_failed(started.elapsed(), true);
                 warn!(error = %err, "invalid JSON payload: routing to DLQ");
                 delivery
                     .nack(BasicNackOptions {
@@ -102,27 +112,31 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
 
         match cmd {
             LedgerCommand::PostTransaction(tx_cmd) => {
-                tx_deliveries.push(delivery);
+                tx_deliveries.push((delivery, started));
                 tx_cmds.push(tx_cmd);
                 if tx_cmds.len() >= batch_size {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
             }
             LedgerCommand::CreateAccount(create_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.create_account(&create_cmd).await {
                     Ok(id) => {
                         info!(account_id = %id, code = %create_cmd.code, "account ready");
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
             LedgerCommand::PostFxTransaction(fx_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.post_fx_transaction(&fx_cmd).await {
                     Ok(posted) => {
@@ -136,14 +150,18 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                             replayed = posted.replayed,
                             "cross-currency transaction committed"
                         );
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
             LedgerCommand::SetFxRate(rate_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.set_fx_rate(&rate_cmd).await {
                     Ok(id) => {
@@ -154,14 +172,18 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                             rate = %rate_cmd.rate,
                             "FX rate stored"
                         );
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
             LedgerCommand::RevalueFxTransaction(revalue_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.revalue_fx_transaction(&revalue_cmd).await {
                     Ok(posted) => {
@@ -173,14 +195,18 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                             replayed = posted.replayed,
                             "FX revaluation committed"
                         );
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
             LedgerCommand::ReverseTransaction(reverse_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.reverse_transaction(&reverse_cmd).await {
                     Ok(posted) => {
@@ -191,14 +217,18 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                             replayed = posted.replayed,
                             "transaction reversal committed"
                         );
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
             LedgerCommand::HoldFunds(hold_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.hold_funds(&hold_cmd).await {
                     Ok(hold_id) => {
@@ -208,26 +238,34 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                             amount = hold_cmd.amount,
                             "funds held"
                         );
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
             LedgerCommand::ReleaseHold(release_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.release_hold(&release_cmd).await {
                     Ok(()) => {
                         info!(hold_id = %release_cmd.hold_id, "funds hold released");
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
             LedgerCommand::SetAccountStatus(status_cmd) => {
                 if !tx_cmds.is_empty() {
-                    flush_tx_batch(&repo, &mut tx_deliveries, &mut tx_cmds).await?;
+                    flush_tx_batch(&repo, &metrics, &mut tx_deliveries, &mut tx_cmds).await?;
                 }
                 match repo.set_account_status(&status_cmd).await {
                     Ok(()) => {
@@ -236,9 +274,13 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
                             status = %status_cmd.status,
                             "account status updated"
                         );
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
-                    Err(err) => nack_by_error(&delivery, &err).await?,
+                    Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
+                        nack_by_error(&delivery, &err).await?
+                    }
                 }
             }
         }
@@ -249,7 +291,8 @@ pub async fn run_single_writer(config: &Config, repo: LedgerRepository) -> Resul
 
 async fn flush_tx_batch(
     repo: &LedgerRepository,
-    deliveries: &mut Vec<Delivery>,
+    metrics: &OperationalMetrics,
+    deliveries: &mut Vec<(Delivery, Instant)>,
     cmds: &mut Vec<PostTransactionCmd>,
 ) -> Result<(), LedgerError> {
     if cmds.is_empty() {
@@ -258,12 +301,14 @@ async fn flush_tx_batch(
 
     match repo.post_transactions_batch(cmds).await {
         Ok(results) => {
-            for (delivery, res) in deliveries.drain(..).zip(results.into_iter()) {
+            for ((delivery, started), res) in deliveries.drain(..).zip(results) {
                 match res {
                     Ok(_) => {
+                        metrics.command_succeeded(started.elapsed());
                         delivery.ack(BasicAckOptions::default()).await?;
                     }
                     Err(err) => {
+                        metrics.command_failed(started.elapsed(), err.is_permanent());
                         nack_by_error(&delivery, &err).await?;
                     }
                 }
@@ -271,7 +316,8 @@ async fn flush_tx_batch(
         }
         Err(err) => {
             error!(error = %err, batch_len = deliveries.len(), "transient batch error: requeueing all");
-            for delivery in deliveries.drain(..) {
+            for (delivery, started) in deliveries.drain(..) {
+                metrics.command_failed(started.elapsed(), false);
                 delivery
                     .nack(BasicNackOptions {
                         requeue: true,

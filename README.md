@@ -11,7 +11,9 @@ API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-w
                                                                   transient failure -> bounded retry
 ```
 
-## Core Schema (6 ledger tables + 3 durability tables)
+The engine election is backed by the PostgreSQL `writer_leadership` row. Only the current lease holder consumes commands, and every fenced ledger mutation revalidates ownership while holding the leadership row lock through commit.
+
+## Core Schema (6 ledger tables + 4 durability/coordination tables)
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)` and payload hash for new records.
@@ -22,6 +24,7 @@ API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-w
 7. `command_outbox` — durable API commands awaiting confirmed RabbitMQ publication.
 8. `command_receipts` — atomic command outcomes and permanent-failure receipts.
 9. `command_attempts` — persistent transient retry counts.
+10. `writer_leadership` — singleton writer owner, monotonically increasing fencing token, lease expiry, and heartbeat.
 
 Accounts can be `active`, `frozen`, or `closed`. Frozen accounts reject debits but accept credits. Closed accounts reject all entries and are terminal. An account can close only when its ledger balance and held balance are both zero.
 
@@ -190,6 +193,10 @@ New transaction and hold records also bind their domain idempotency keys to payl
 
 The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Business validation outcomes do not reset infrastructure breaker health. Reconciliation query or report errors also pause the writer. While the writer is paused or the circuit is open, `POST /commands` returns `503` and the outbox relay stops publishing to provide backpressure. The confirmed `/failsafe/resume` endpoint performs a fresh reconciliation with a 30-second timeout and a bounded broker health check, and resumes only when both are clean.
 
+Writer leadership uses a database lease rather than a process-local consumer flag. The leader renews its lease while idle and before command processing; contenders do not consume until they win election. Each fenced ledger or retry-metadata transaction locks the singleton leadership row, requires the same owner with an unexpired lease, and holds that lock until commit. An expired owner must explicitly re-enter election, and each takeover advances `fence_token`, so a stale writer cannot commit after another owner takes over. API outbox intake and relay status updates remain available independently of writer leadership. Failsafe pause state and multi-relay coordination remain separate follow-ups.
+
+`WRITER_LEASE_MS` defaults to `30000`; `WRITER_HEARTBEAT_MS` defaults to `10000`. Startup rejects a non-positive lease or heartbeat, or a heartbeat that is not shorter than the lease. `LedgerRepository::new` defaults to fenced mode with a 30-second lease; isolated tests and benchmarks explicitly use `new_unfenced` and must not be used as production writers.
+
 ### Operational metrics
 
 `GET /metrics` preserves the existing `queue` and `dlq` objects and adds an `operational` object. Its counters are process-local and reset when the engine restarts:
@@ -264,6 +271,14 @@ cargo run --bin idempotency_e2e_test
 ```
 
 It verifies account-configuration conflicts, payload binding for regular and batch transactions, holds, FX, revaluation, and reversal replay behavior.
+
+With PostgreSQL running and no other active writer, execute the writer-fencing integration test:
+
+```bash
+cargo run --bin writer_fencing_e2e_test
+```
+
+It verifies initial election, contender rejection, expired-owner fencing, stale-writer rejection, monotonically increasing tokens, release/reacquisition, and simultaneous startup with exactly one leader.
 
 The local recovery drill is available through `make recovery-drill`; see [the recovery runbook](docs/recovery-runbook.md). It requires explicit confirmation and loopback-only database URLs.
 

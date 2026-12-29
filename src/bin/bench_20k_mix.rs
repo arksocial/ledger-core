@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await?;
 
-    let repo = LedgerRepository::new(pool.clone());
+    let repo = LedgerRepository::new_unfenced(pool.clone());
     repo.run_migrations().await?;
 
     let treasury = format!("cash:treasury:{short_id}");

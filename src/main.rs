@@ -24,6 +24,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env();
+    anyhow::ensure!(
+        config.writer_lease_ms > 0
+            && config.writer_heartbeat_ms > 0
+            && config.writer_heartbeat_ms < config.writer_lease_ms,
+        "writer heartbeat must be positive and shorter than writer lease"
+    );
     info!(
         queue = %config.queue_name,
         dlq = %config.dlq_name,
@@ -36,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await?;
 
-    let repo = LedgerRepository::new(pool);
+    let repo = LedgerRepository::new_fenced(pool, Duration::from_millis(config.writer_lease_ms));
     repo.run_migrations().await?;
     info!("database migrations applied");
     let operational_metrics = Arc::new(OperationalMetrics::default());
@@ -118,23 +124,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let writer_metrics = Arc::clone(&operational_metrics);
-    tokio::select! {
+    let result: anyhow::Result<()> = tokio::select! {
         res = queue::run_single_writer(
             &config,
-            repo,
+            repo.clone(),
             writer_metrics,
             circuit_breaker,
             writer_control,
-        ) => {
-            if let Err(err) = res {
-                warn!(error = %err, "single-writer loop exited with error");
-                return Err(err.into());
-            }
-        }
+        ) => res.map_err(Into::into),
         _ = tokio::signal::ctrl_c() => {
             info!("shutdown signal received, exiting cleanly");
+            Ok(())
         }
+    };
+    if let Err(err) = repo.release_writer_leadership().await {
+        warn!(error = %err, "failed to release writer leadership during shutdown");
     }
-
-    Ok(())
+    result
 }

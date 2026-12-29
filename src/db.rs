@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -16,6 +17,13 @@ use crate::error::LedgerError;
 #[derive(Clone)]
 pub struct LedgerRepository {
     pool: PgPool,
+    writer: Option<WriterIdentity>,
+}
+
+#[derive(Clone)]
+struct WriterIdentity {
+    owner_id: Uuid,
+    lease: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -114,15 +122,137 @@ fn ensure_idempotency_hash(
 
 impl LedgerRepository {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self::new_fenced(pool, Duration::from_secs(30))
+    }
+
+    pub fn new_unfenced(pool: PgPool) -> Self {
+        Self { pool, writer: None }
+    }
+
+    pub fn new_fenced(pool: PgPool, lease: Duration) -> Self {
+        Self {
+            pool,
+            writer: Some(WriterIdentity {
+                owner_id: Uuid::now_v7(),
+                lease,
+            }),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
 
+    pub fn is_fenced(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub fn writer_owner_id(&self) -> Option<Uuid> {
+        self.writer.as_ref().map(|writer| writer.owner_id)
+    }
+
     pub async fn run_migrations(&self) -> Result<(), sqlx::migrate::MigrateError> {
         sqlx::migrate!("./migrations").run(&self.pool).await
+    }
+
+    pub async fn acquire_writer_leadership(&self) -> Result<(), LedgerError> {
+        let writer = self.writer.as_ref().ok_or_else(|| {
+            LedgerError::Validation("repository is not configured for writer fencing".into())
+        })?;
+        let mut tx = self.pool.begin().await?;
+        let result = self.ensure_writer_leadership(&mut tx, writer, true).await;
+        finish_transaction(tx, result).await
+    }
+
+    pub async fn release_writer_leadership(&self) -> Result<(), LedgerError> {
+        let Some(writer) = self.writer.as_ref() else {
+            return Ok(());
+        };
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE writer_leadership
+            SET owner_id = NULL, expires_at = NOW(), heartbeat_at = NOW()
+            WHERE singleton = 1 AND owner_id = $1
+            "#,
+        )
+        .bind(writer.owner_id)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+        .map_err(LedgerError::from);
+        finish_transaction(tx, result).await
+    }
+
+    async fn begin_write_tx(&self) -> Result<Transaction<'_, Postgres>, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(writer) = self.writer.clone() {
+            if let Err(err) = self.ensure_writer_leadership(&mut tx, &writer, false).await {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
+        Ok(tx)
+    }
+
+    async fn ensure_writer_leadership(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        writer: &WriterIdentity,
+        allow_acquire: bool,
+    ) -> Result<(), LedgerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT owner_id, fence_token, (expires_at > clock_timestamp()) AS unexpired
+            FROM writer_leadership
+            WHERE singleton = 1
+            FOR UPDATE
+            "#,
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        let current_owner: Option<Uuid> = row.get("owner_id");
+        let current_token: i64 = row.get("fence_token");
+        let unexpired: bool = row.get("unexpired");
+        let same_owner = current_owner == Some(writer.owner_id);
+
+        if unexpired && !same_owner {
+            return Err(LedgerError::WriterNotLeader);
+        }
+        if !unexpired && !allow_acquire {
+            return Err(if same_owner {
+                LedgerError::WriterFenced
+            } else {
+                LedgerError::WriterNotLeader
+            });
+        }
+
+        let next_token = if same_owner && unexpired {
+            current_token
+        } else {
+            current_token
+                .checked_add(1)
+                .ok_or(LedgerError::Overflow)?
+        };
+        let updated = sqlx::query(
+            r#"
+            UPDATE writer_leadership
+            SET owner_id = $1,
+                fence_token = $2,
+                expires_at = clock_timestamp() + make_interval(secs => $3),
+                heartbeat_at = clock_timestamp()
+            WHERE singleton = 1
+            "#,
+        )
+        .bind(writer.owner_id)
+        .bind(next_token)
+        .bind(writer.lease.as_secs_f64())
+        .execute(&mut **tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(LedgerError::WriterFenced);
+        }
+        Ok(())
     }
 
     pub async fn enqueue_command(&self, envelope: &CommandEnvelope) -> Result<bool, LedgerError> {
@@ -215,7 +345,8 @@ impl LedgerRepository {
         command_id: Uuid,
         error: &LedgerError,
     ) -> Result<u32, LedgerError> {
-        let row = sqlx::query(
+        let mut tx = self.begin_write_tx().await?;
+        let result = sqlx::query(
             r#"
             INSERT INTO command_attempts (command_id, attempt_count, last_error)
             VALUES ($1, 1, $2)
@@ -228,18 +359,25 @@ impl LedgerRepository {
         )
         .bind(command_id)
         .bind(error.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        let count: i32 = row.get("attempt_count");
-        Ok(count.max(0) as u32)
+        .fetch_one(&mut *tx)
+        .await
+        .map(|row| {
+            let count: i32 = row.get("attempt_count");
+            count.max(0) as u32
+        })
+        .map_err(LedgerError::from);
+        finish_transaction(tx, result).await
     }
 
     pub async fn clear_command_attempt(&self, command_id: Uuid) -> Result<(), LedgerError> {
-        sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+        let mut tx = self.begin_write_tx().await?;
+        let result = sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
             .bind(command_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+            .execute(&mut *tx)
+            .await
+            .map(|_| ())
+            .map_err(LedgerError::from);
+        finish_transaction(tx, result).await
     }
 
     pub async fn execute_command(
@@ -247,7 +385,7 @@ impl LedgerRepository {
         parsed: &ParsedCommand,
     ) -> Result<CommandExecution, LedgerError> {
         let envelope = &parsed.envelope;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let existing = sqlx::query(
             r#"
             SELECT status, payload_hash, result, error
@@ -420,7 +558,7 @@ impl LedgerRepository {
     }
 
     pub async fn create_account(&self, cmd: &CreateAccountCmd) -> Result<Uuid, LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.create_account_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -477,7 +615,7 @@ impl LedgerRepository {
     }
 
     pub async fn set_fx_rate(&self, cmd: &SetFxRateCmd) -> Result<Uuid, LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.set_fx_rate_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -512,7 +650,7 @@ impl LedgerRepository {
     }
 
     pub async fn hold_funds(&self, cmd: &HoldFundsCmd) -> Result<Uuid, LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.hold_funds_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -598,7 +736,7 @@ impl LedgerRepository {
     }
 
     pub async fn release_hold(&self, cmd: &ReleaseHoldCmd) -> Result<(), LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.release_hold_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -652,7 +790,7 @@ impl LedgerRepository {
     }
 
     pub async fn set_account_status(&self, cmd: &SetAccountStatusCmd) -> Result<(), LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.set_account_status_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -715,7 +853,7 @@ impl LedgerRepository {
         &self,
         cmd: &PostTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.post_transaction_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -868,7 +1006,7 @@ impl LedgerRepository {
         &self,
         cmd: &PostFxTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.post_fx_transaction_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -1069,7 +1207,7 @@ impl LedgerRepository {
         &self,
         cmd: &RevalueFxTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.revalue_fx_transaction_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -1222,7 +1360,7 @@ impl LedgerRepository {
         &self,
         cmd: &ReverseTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.reverse_transaction_tx(&mut tx, cmd).await;
         finish_transaction(tx, result).await
     }
@@ -1469,7 +1607,7 @@ impl LedgerRepository {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_tx().await?;
         let result = self.post_transactions_batch_tx(&mut tx, cmds).await;
         finish_transaction(tx, result).await
     }

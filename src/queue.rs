@@ -28,7 +28,28 @@ pub async fn run_single_writer(
     breaker: CircuitBreaker,
     writer_control: WriterControl,
 ) -> Result<(), LedgerError> {
+    if !repo.is_fenced() {
+        return Err(LedgerError::Validation(
+            "single-writer requires a fenced repository".into(),
+        ));
+    }
     loop {
+        if let Err(err) = repo.acquire_writer_leadership().await {
+            if err.is_writer_leadership() {
+                tokio::time::sleep(Duration::from_millis(
+                    config.writer_heartbeat_ms.max(100),
+                ))
+                .await;
+                continue;
+            }
+            breaker.record_failure();
+            warn!(error = %err, "writer leadership acquisition failed; retrying");
+            tokio::time::sleep(Duration::from_millis(config.retry_backoff_ms.max(100))).await;
+            continue;
+        }
+        if let Some(owner) = repo.writer_owner_id() {
+            info!(owner = %owner, "writer leadership acquired");
+        }
         match run_writer(
             config,
             repo.clone(),
@@ -39,6 +60,13 @@ pub async fn run_single_writer(
         .await
         {
             Ok(()) => return Ok(()),
+            Err(err) if err.is_writer_leadership() => {
+                warn!(error = %err, "writer leadership lost; re-entering election");
+                tokio::time::sleep(Duration::from_millis(
+                    config.writer_heartbeat_ms.max(100),
+                ))
+                .await;
+            }
             Err(err) => {
                 breaker.record_failure();
                 warn!(error = %err, "single-writer connection failed; reconnecting");
@@ -63,10 +91,14 @@ async fn run_writer(
     channel
         .basic_qos(prefetch as u16, BasicQosOptions::default())
         .await?;
+    let consumer_tag = repo
+        .writer_owner_id()
+        .map(|owner| format!("ledger-single-writer:{owner}"))
+        .unwrap_or_else(|| "ledger-single-writer".into());
     let mut consumer = channel
         .basic_consume(
             &config.queue_name,
-            "ledger-single-writer",
+            &consumer_tag,
             BasicConsumeOptions::default(),
             FieldTable::default(),
         )
@@ -79,6 +111,7 @@ async fn run_writer(
     );
 
     loop {
+        repo.acquire_writer_leadership().await?;
         if writer_control.is_paused() {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
@@ -93,14 +126,23 @@ async fn run_writer(
             continue;
         }
 
-        let delivery = match consumer.next().await {
-            Some(Ok(delivery)) => delivery,
-            Some(Err(err)) => {
+        let delivery = match tokio::time::timeout(
+            Duration::from_millis(config.writer_heartbeat_ms.max(1)),
+            consumer.next(),
+        )
+        .await
+        {
+            Err(_) => {
+                repo.acquire_writer_leadership().await?;
+                continue;
+            }
+            Ok(Some(Ok(delivery))) => delivery,
+            Ok(Some(Err(err))) => {
                 breaker.record_failure();
                 error!(error = %err, "failed to receive delivery from RabbitMQ");
                 continue;
             }
-            None => {
+            Ok(None) => {
                 return Err(LedgerError::Transient("RabbitMQ consumer stopped".into()));
             }
         };
@@ -135,6 +177,11 @@ async fn run_writer(
                 log_execution(command_id, command_type, &execution);
                 delivery.ack(BasicAckOptions::default()).await?;
             }
+            Err(err) if err.is_writer_leadership() => {
+                warn!(error = %err, "writer leadership lost during command; requeueing");
+                nack(&delivery, true).await?;
+                return Err(err);
+            }
             Err(err) => {
                 metrics.command_failed(started.elapsed(), err.is_permanent());
                 if err.is_permanent() {
@@ -144,6 +191,11 @@ async fn run_writer(
                     breaker.record_failure();
                     let attempt = match repo.record_command_attempt(command_id, &err).await {
                         Ok(attempt) => attempt,
+                        Err(record_err) if record_err.is_writer_leadership() => {
+                            warn!(error = %record_err, "writer leadership lost while recording retry; requeueing");
+                            nack(&delivery, true).await?;
+                            return Err(record_err);
+                        }
                         Err(record_err) => {
                             error!(error = %record_err, "failed to persist command retry attempt");
                             nack(&delivery, true).await?;
@@ -153,6 +205,11 @@ async fn run_writer(
                     if attempt > config.max_retries {
                         warn!(command_id = %command_id, attempt = attempt, "retry limit reached: routing to DLQ");
                         if let Err(clear_err) = repo.clear_command_attempt(command_id).await {
+                            if clear_err.is_writer_leadership() {
+                                warn!(error = %clear_err, "writer leadership lost while clearing retry; requeueing");
+                                nack(&delivery, true).await?;
+                                return Err(clear_err);
+                            }
                             warn!(error = %clear_err, "failed to reset exhausted retry budget");
                         }
                         nack(&delivery, false).await?;

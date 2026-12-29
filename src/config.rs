@@ -17,6 +17,8 @@ pub struct Config {
     pub retry_backoff_ms: u64,
     pub circuit_breaker_threshold: u32,
     pub circuit_breaker_reset_ms: u64,
+    pub writer_lease_ms: u64,
+    pub writer_heartbeat_ms: u64,
     pub reconciliation_enabled: bool,
     pub reconciliation_interval_ms: u64,
 }
@@ -48,6 +50,8 @@ impl Config {
             retry_backoff_ms: env_u64("RETRY_BACKOFF_MS", 100),
             circuit_breaker_threshold: env_u32("CIRCUIT_BREAKER_THRESHOLD", 5),
             circuit_breaker_reset_ms: env_u64("CIRCUIT_BREAKER_RESET_MS", 5_000),
+            writer_lease_ms: env_u64("WRITER_LEASE_MS", 30_000),
+            writer_heartbeat_ms: env_u64("WRITER_HEARTBEAT_MS", 10_000),
             reconciliation_enabled: env_bool("RECONCILIATION_ENABLED", true),
             reconciliation_interval_ms: env_u64("RECONCILIATION_INTERVAL_MS", 30_000),
         }

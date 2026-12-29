@@ -11,6 +11,14 @@ pub struct Config {
     pub tx_ttl_secs: i64,
     pub api_addr: String,
     pub api_token: Option<String>,
+    pub outbox_poll_ms: u64,
+    pub outbox_batch_size: usize,
+    pub max_retries: u32,
+    pub retry_backoff_ms: u64,
+    pub circuit_breaker_threshold: u32,
+    pub circuit_breaker_reset_ms: u64,
+    pub reconciliation_enabled: bool,
+    pub reconciliation_interval_ms: u64,
 }
 
 impl Config {
@@ -34,6 +42,46 @@ impl Config {
                 .unwrap_or(60),
             api_addr: env::var("API_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string()),
             api_token: env::var("API_TOKEN").ok().filter(|v| !v.is_empty()),
+            outbox_poll_ms: env_u64("OUTBOX_POLL_MS", 100),
+            outbox_batch_size: env_usize("OUTBOX_BATCH_SIZE", 100),
+            max_retries: env_u32("MAX_RETRIES", 5),
+            retry_backoff_ms: env_u64("RETRY_BACKOFF_MS", 100),
+            circuit_breaker_threshold: env_u32("CIRCUIT_BREAKER_THRESHOLD", 5),
+            circuit_breaker_reset_ms: env_u64("CIRCUIT_BREAKER_RESET_MS", 5_000),
+            reconciliation_enabled: env_bool("RECONCILIATION_ENABLED", true),
+            reconciliation_interval_ms: env_u64("RECONCILIATION_INTERVAL_MS", 30_000),
         }
     }
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    env::var(name)
+        .ok()
+        .and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(default)
 }

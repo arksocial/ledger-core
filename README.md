@@ -5,13 +5,13 @@ Minimalist double-entry ledger core engine using the **Single-Writer Principle**
 ## Architecture
 
 ```
-Producers -> RabbitMQ (ledger.commands, prefetch=1) -> Single-Writer Engine (Rust) -> PostgreSQL (6 tables)
-                                                              |
-                                                 permanent err -> ledger.commands.dlq
-                                                 transient err -> nack + requeue
+API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-writer -> PostgreSQL ledger + receipts
+                                      |                         |
+                                      +-> confirmed publish     +-> permanent failure -> DLQ
+                                                                  transient failure -> bounded retry
 ```
 
-## Core Schema (6 Tables)
+## Core Schema (6 ledger tables + 3 durability tables)
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)`.
@@ -19,6 +19,9 @@ Producers -> RabbitMQ (ledger.commands, prefetch=1) -> Single-Writer Engine (Rus
 4. `fx_rates` — time-stamped exchange rates by base/quote currency, source, and effective time.
 5. `transaction_reversals` — one-to-one mapping between an original transaction and its reversal.
 6. `fund_holds` — idempotent fund reservations with `held` and `released` states.
+7. `command_outbox` — durable API commands awaiting confirmed RabbitMQ publication.
+8. `command_receipts` — atomic command outcomes and permanent-failure receipts.
+9. `command_attempts` — persistent transient retry counts.
 
 Accounts can be `active`, `frozen`, or `closed`. Frozen accounts reject debits but accept credits. Closed accounts reject all entries and are terminal. An account can close only when its ledger balance and held balance are both zero.
 
@@ -30,7 +33,7 @@ make up
 make run
 ```
 
-## Sample Commands (JSON payloads to `ledger.commands`)
+## Sample Commands (JSON command bodies)
 
 Create account:
 ```json
@@ -141,9 +144,10 @@ Holds require an `active` account and cannot exceed `available_balance`. A trans
 
 The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1:8080` and must be a loopback address. All endpoints require `Authorization: Bearer <API_TOKEN>`.
 
-- `POST /commands` — publish a JSON `LedgerCommand`.
-- `GET /health`
-- `GET /metrics` — queue and DLQ message/consumer depths plus operational command counters, error rate, and processing latency.
+- `POST /commands` — durably enqueue a JSON `LedgerCommand` through the transactional outbox; returns `command_id`.
+- `GET /health` — includes writer pause and circuit-breaker state.
+- `GET /metrics` — queue and DLQ depths, operational command counters, latency, and failsafe state.
+- `POST /failsafe/resume` — confirmed operator resume after reconciliation or circuit-breaker pause; requires `{"confirm":true}`.
 - `GET /reports/trial-balance?currency=USD` — read-only account and currency reconciliation report.
 - `POST /dlq/replay` — replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`.
 - `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
@@ -165,6 +169,25 @@ curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application
 
 Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages. Replay requests time out after 30 seconds. Replay is at-least-once; a failure after publish can produce a duplicate, so ledger commands must remain idempotent by their idempotency keys.
 
+### Durable command flow and failsafes
+
+`POST /commands` accepts the existing command JSON and optionally an `Idempotency-Key` UUID header. It also accepts an envelope with an explicit identity:
+
+```json
+{
+  "command_id": "<command-uuid>",
+  "command": {
+    "type": "create_account",
+    "code": "user:alice",
+    "currency": "USD"
+  }
+}
+```
+
+The API stores the envelope in `command_outbox` before returning `202`. The relay publishes with broker confirmation and mandatory routing, then marks the row `sent`. A crash after publish can cause a duplicate delivery, but the command ID and payload hash make processing idempotent. Reusing an ID with a different payload is rejected.
+
+The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Reconciliation checks pause the writer on drift or timeout. Use the confirmed `/failsafe/resume` endpoint only after resolving the cause.
+
 ### Operational metrics
 
 `GET /metrics` preserves the existing `queue` and `dlq` objects and adds an `operational` object. Its counters are process-local and reset when the engine restarts:
@@ -175,7 +198,7 @@ Replay uses isolated admin channels, serialized replay requests, mandatory routi
 - `error_rate` is `commands_failed / commands_received`, or `0` before any commands are received.
 - `processing_latency` contains `count`, `total_ms`, `average_ms`, and `max_ms`; latency values are milliseconds for completed delivery attempts, including failed attempts.
 
-Transient retries are counted as separate attempts. Metrics contain no command payloads, tokens, or other secrets.
+Transient retries are counted as separate attempts. The top-level `failsafe` object reports `writer_paused` and circuit-breaker state. Metrics contain no command payloads, tokens, or other secrets.
 
 ## Verification
 
@@ -223,6 +246,16 @@ cargo run --bin trial_balance_e2e_test
 ```
 
 It verifies currency filtering, debit/credit totals, held and available balances, entry reconciliation, deliberate balance-drift detection, report indexes, and repeatable-read consistency.
+
+With PostgreSQL running, execute the failsafe integration test:
+
+```bash
+cargo run --bin failsafe_e2e_test
+```
+
+It verifies outbox deduplication, receipt replay, permanent-failure receipts, retry persistence, and reconciliation pause/resume.
+
+The local recovery drill is available through `make recovery-drill`; see [the recovery runbook](docs/recovery-runbook.md). It requires explicit confirmation and loopback-only database URLs.
 
 With PostgreSQL running, execute the bounded trial-balance scale benchmark:
 

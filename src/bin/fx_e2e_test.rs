@@ -1,3 +1,5 @@
+#[path = "../commands.rs"]
+mod commands;
 #[path = "../config.rs"]
 mod config;
 #[path = "../db.rs"]

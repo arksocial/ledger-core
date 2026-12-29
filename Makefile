@@ -1,4 +1,4 @@
-.PHONY: up down run test check fmt clippy
+.PHONY: up down run test check fmt clippy recovery-drill
 
 up:
 	docker compose up -d
@@ -20,3 +20,6 @@ fmt:
 
 clippy:
 	cargo clippy --all-targets -- -D warnings
+
+recovery-drill:
+	./scripts/recovery_drill.sh

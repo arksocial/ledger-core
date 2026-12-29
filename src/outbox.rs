@@ -23,6 +23,7 @@ pub async fn run_relay(
             continue;
         }
         if let Err(err) = run_connection(&config, &repo, &control, &breaker).await {
+            breaker.record_failure();
             warn!(error = %err, "outbox relay disconnected; retrying");
             tokio::time::sleep(Duration::from_millis(config.outbox_poll_ms.max(10))).await;
         }
@@ -51,6 +52,7 @@ async fn run_connection(
         let records = match repo.pending_outbox(config.outbox_batch_size).await {
             Ok(records) => records,
             Err(err) => {
+                breaker.record_failure();
                 warn!(error = %err, "failed to read outbox; retrying");
                 tokio::time::sleep(Duration::from_millis(config.outbox_poll_ms.max(10))).await;
                 continue;

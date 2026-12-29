@@ -85,6 +85,33 @@ async fn finish_transaction<T>(
     }
 }
 
+fn idempotency_hash<T: serde::Serialize>(
+    command_type: &str,
+    command: &T,
+) -> Result<Uuid, LedgerError> {
+    let payload = serde_json::to_vec(command)?;
+    let mut bytes = Vec::with_capacity(command_type.len() + payload.len() + 1);
+    bytes.extend_from_slice(command_type.as_bytes());
+    bytes.push(b':');
+    bytes.extend_from_slice(&payload);
+    Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, &bytes))
+}
+
+fn ensure_idempotency_hash(
+    existing_hash: Option<Uuid>,
+    payload_hash: Uuid,
+    idempotency_key: &str,
+) -> Result<(), LedgerError> {
+    if let Some(existing_hash) = existing_hash {
+        if existing_hash != payload_hash {
+            return Err(LedgerError::Validation(format!(
+                "idempotency key {idempotency_key} is already associated with a different payload"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl LedgerRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -407,11 +434,11 @@ impl LedgerRepository {
         let currency = cmd.currency.to_ascii_uppercase();
         let id = Uuid::now_v7();
 
-        let row = sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO accounts (id, code, currency, balance, allow_negative, version)
             VALUES ($1, $2, $3, 0, $4, 0)
-            ON CONFLICT (code) DO UPDATE SET code = EXCLUDED.code
+            ON CONFLICT (code) DO NOTHING
             RETURNING id
             "#,
         )
@@ -419,8 +446,32 @@ impl LedgerRepository {
         .bind(&cmd.code)
         .bind(&currency)
         .bind(cmd.allow_negative)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        if let Some(row) = inserted {
+            return Ok(row.get("id"));
+        }
+
+        let row = sqlx::query(
+            r#"
+            SELECT id, currency, allow_negative
+            FROM accounts
+            WHERE code = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(&cmd.code)
         .fetch_one(&mut **tx)
         .await?;
+        let existing_currency: String = row.get("currency");
+        let existing_allow_negative: bool = row.get("allow_negative");
+        if existing_currency.trim() != currency || existing_allow_negative != cmd.allow_negative {
+            return Err(LedgerError::Validation(format!(
+                "account {} already exists with a different configuration",
+                cmd.code
+            )));
+        }
 
         Ok(row.get("id"))
     }
@@ -472,12 +523,17 @@ impl LedgerRepository {
         cmd: &HoldFundsCmd,
     ) -> Result<Uuid, LedgerError> {
         cmd.validate()?;
+        let payload_hash = idempotency_hash("hold_funds", cmd)?;
 
-        if let Some(row) = sqlx::query("SELECT id FROM fund_holds WHERE idempotency_key = $1")
-            .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut **tx)
-            .await?
+        if let Some(row) = sqlx::query(
+            "SELECT id, payload_hash FROM fund_holds WHERE idempotency_key = $1",
+        )
+        .bind(&cmd.idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await?
         {
+            let existing_hash: Option<Uuid> = row.get("payload_hash");
+            ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
             let hold_id = row.get("id");
             return Ok(hold_id);
         }
@@ -522,14 +578,15 @@ impl LedgerRepository {
         let hold_id = Uuid::now_v7();
         sqlx::query(
             r#"
-            INSERT INTO fund_holds (id, account_id, idempotency_key, amount)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO fund_holds (id, account_id, idempotency_key, amount, payload_hash)
+            VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(hold_id)
         .bind(account_id)
         .bind(&cmd.idempotency_key)
         .bind(cmd.amount)
+        .bind(payload_hash)
         .execute(&mut **tx)
         .await?;
         sqlx::query("UPDATE accounts SET held_balance = $1, version = version + 1 WHERE id = $2")
@@ -670,13 +727,18 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         cmd.validate()?;
         let currency = cmd.currency.to_ascii_uppercase();
+        let payload_hash = idempotency_hash("post_transaction", cmd)?;
 
         // 1. Idempotency check: if we already processed this key, return the existing tx.
-        if let Some(row) = sqlx::query("SELECT id FROM transactions WHERE idempotency_key = $1")
-            .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut **tx)
-            .await?
+        if let Some(row) = sqlx::query(
+            "SELECT id, payload_hash FROM transactions WHERE idempotency_key = $1",
+        )
+        .bind(&cmd.idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await?
         {
+            let existing_hash: Option<Uuid> = row.get("payload_hash");
+            ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
             let existing_id: Uuid = row.get("id");
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
@@ -740,14 +802,15 @@ impl LedgerRepository {
         let tx_id = Uuid::now_v7();
         sqlx::query(
             r#"
-            INSERT INTO transactions (id, idempotency_key, description, metadata)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash)
+            VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(tx_id)
         .bind(&cmd.idempotency_key)
         .bind(&cmd.description)
         .bind(&cmd.metadata)
+        .bind(payload_hash)
         .execute(&mut **tx)
         .await?;
 
@@ -820,13 +883,18 @@ impl LedgerRepository {
         let to_currency = cmd.to_currency.to_ascii_uppercase();
         let from_clearing_code = format!("{}:{}", cmd.clearing_prefix, from_currency);
         let to_clearing_code = format!("{}:{}", cmd.clearing_prefix, to_currency);
+        let payload_hash = idempotency_hash("post_fx_transaction", cmd)?;
 
         // 1. Idempotency check.
-        if let Some(row) = sqlx::query("SELECT id FROM transactions WHERE idempotency_key = $1")
-            .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut **tx)
-            .await?
+        if let Some(row) = sqlx::query(
+            "SELECT id, payload_hash FROM transactions WHERE idempotency_key = $1",
+        )
+        .bind(&cmd.idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await?
         {
+            let existing_hash: Option<Uuid> = row.get("payload_hash");
+            ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
             let existing_id: Uuid = row.get("id");
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
@@ -938,14 +1006,15 @@ impl LedgerRepository {
         let tx_id = Uuid::now_v7();
         sqlx::query(
             r#"
-            INSERT INTO transactions (id, idempotency_key, description, metadata)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash)
+            VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(tx_id)
         .bind(&cmd.idempotency_key)
         .bind(&cmd.description)
         .bind(&metadata)
+        .bind(payload_hash)
         .execute(&mut **tx)
         .await?;
 
@@ -1164,6 +1233,7 @@ impl LedgerRepository {
         cmd: &ReverseTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
         cmd.validate()?;
+        let payload_hash = idempotency_hash("reverse_transaction", cmd)?;
 
         let rows = sqlx::query(
             r#"
@@ -1198,12 +1268,22 @@ impl LedgerRepository {
         }
 
         if let Some(row) = sqlx::query(
-            "SELECT reversal_transaction_id FROM transaction_reversals WHERE original_transaction_id = $1",
+            r#"
+            SELECT tr.reversal_transaction_id, t.idempotency_key AS reversal_idempotency_key, t.payload_hash
+            FROM transaction_reversals tr
+            JOIN transactions t ON t.id = tr.reversal_transaction_id
+            WHERE tr.original_transaction_id = $1
+            "#,
         )
         .bind(cmd.transaction_id)
         .fetch_optional(&mut **tx)
         .await?
         {
+            let existing_key: String = row.get("reversal_idempotency_key");
+            if existing_key == cmd.idempotency_key {
+                let existing_hash: Option<Uuid> = row.get("payload_hash");
+                ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
+            }
             let existing_id: Uuid = row.get("reversal_transaction_id");
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
@@ -1213,11 +1293,15 @@ impl LedgerRepository {
             });
         }
 
-        if let Some(row) = sqlx::query("SELECT id FROM transactions WHERE idempotency_key = $1")
-            .bind(&cmd.idempotency_key)
-            .fetch_optional(&mut **tx)
-            .await?
+        if let Some(row) = sqlx::query(
+            "SELECT id, payload_hash FROM transactions WHERE idempotency_key = $1",
+        )
+        .bind(&cmd.idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await?
         {
+            let existing_hash: Option<Uuid> = row.get("payload_hash");
+            ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
             let existing_id: Uuid = row.get("id");
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
@@ -1305,14 +1389,15 @@ impl LedgerRepository {
 
         sqlx::query(
             r#"
-            INSERT INTO transactions (id, idempotency_key, description, metadata)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash)
+            VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(tx_id)
         .bind(&cmd.idempotency_key)
         .bind(&description)
         .bind(&metadata)
+        .bind(payload_hash)
         .execute(&mut **tx)
         .await?;
 
@@ -1410,17 +1495,19 @@ impl LedgerRepository {
 
         // 1. Bulk idempotency check.
         let existing_rows = sqlx::query(
-            "SELECT idempotency_key, id FROM transactions WHERE idempotency_key = ANY($1)",
+            "SELECT idempotency_key, id, payload_hash FROM transactions WHERE idempotency_key = ANY($1)",
         )
         .bind(&idem_keys)
         .fetch_all(&mut **tx)
         .await?;
 
-        let mut existing_keys: HashMap<String, Uuid> = HashMap::with_capacity(existing_rows.len());
+        let mut existing_keys: HashMap<String, (Uuid, Option<Uuid>)> =
+            HashMap::with_capacity(existing_rows.len());
         for row in existing_rows {
             let key: String = row.get("idempotency_key");
             let id: Uuid = row.get("id");
-            existing_keys.insert(key, id);
+            let payload_hash: Option<Uuid> = row.get("payload_hash");
+            existing_keys.insert(key, (id, payload_hash));
         }
 
         // 2. Bulk lock all distinct accounts in sorted order.
@@ -1463,6 +1550,7 @@ impl LedgerRepository {
         let mut tx_keys: Vec<String> = Vec::with_capacity(cmds.len());
         let mut tx_descs: Vec<String> = Vec::with_capacity(cmds.len());
         let mut tx_metas: Vec<serde_json::Value> = Vec::with_capacity(cmds.len());
+        let mut tx_payload_hashes: Vec<Uuid> = Vec::with_capacity(cmds.len());
 
         let mut ent_tx_ids: Vec<Uuid> = Vec::new();
         let mut ent_acct_ids: Vec<Uuid> = Vec::new();
@@ -1475,8 +1563,21 @@ impl LedgerRepository {
                 results.push(Err(err));
                 continue;
             }
+            let payload_hash = match idempotency_hash("post_transaction", cmd) {
+                Ok(hash) => hash,
+                Err(err) => {
+                    results.push(Err(err));
+                    continue;
+                }
+            };
 
-            if let Some(&existing_id) = existing_keys.get(&cmd.idempotency_key) {
+            if let Some(&(existing_id, existing_hash)) = existing_keys.get(&cmd.idempotency_key) {
+                if let Err(err) =
+                    ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)
+                {
+                    results.push(Err(err));
+                    continue;
+                }
                 results.push(Ok(PostedTransaction {
                     transaction_id: existing_id,
                     idempotency_key: cmd.idempotency_key.clone(),
@@ -1529,12 +1630,13 @@ impl LedgerRepository {
 
             // Apply command to in-memory running balances and append to bulk buffers.
             let tx_id = Uuid::now_v7();
-            existing_keys.insert(cmd.idempotency_key.clone(), tx_id);
+            existing_keys.insert(cmd.idempotency_key.clone(), (tx_id, Some(payload_hash)));
 
             tx_ids.push(tx_id);
             tx_keys.push(cmd.idempotency_key.clone());
             tx_descs.push(cmd.description.clone());
             tx_metas.push(cmd.metadata.clone());
+            tx_payload_hashes.push(payload_hash);
 
             for (entry, next_balance) in cmd.entries.iter().zip(entry_balances) {
                 let state = accounts
@@ -1565,14 +1667,15 @@ impl LedgerRepository {
         if !tx_ids.is_empty() {
             sqlx::query(
                 r#"
-                INSERT INTO transactions (id, idempotency_key, description, metadata)
-                SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::jsonb[])
+                INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash)
+                SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::uuid[])
                 "#,
             )
             .bind(&tx_ids)
             .bind(&tx_keys)
             .bind(&tx_descs)
             .bind(&tx_metas)
+            .bind(&tx_payload_hashes)
             .execute(&mut **tx)
             .await?;
 

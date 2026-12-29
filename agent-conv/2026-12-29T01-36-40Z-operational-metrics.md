@@ -41,4 +41,4 @@ Implement phase 2 operational observability for ledger-core: processed, failed, 
 
 ## Final response summary
 
-Operational observability is implemented and verified. Committed as `eb2dcfc`, pushed on `vibe/operational-metrics-3d6ba3`, and opened as draft PR #8 at https://github.com/arksocial/ledger-core/pull/8. CI monitoring was offered and is pending user approval.
+Operational observability is implemented and verified. Committed as `eb2dcfc`, pushed on `vibe/operational-metrics-3d6ba3`, and opened as PR #8 at https://github.com/arksocial/ledger-core/pull/8. CI monitoring found no checks or Actions runs because GitHub Actions CI was removed in PR #5. The user approved marking the PR ready for review; it is open, non-draft, and has a clean merge state.

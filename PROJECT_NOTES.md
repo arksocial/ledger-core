@@ -19,6 +19,12 @@ API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> Postgr
 - Durable consumer deliveries execute one command per database transaction with receipt tracking.
 - The repository batch API remains available for benchmarks and direct callers; it is not required by the durable consumer path.
 
+## Product Boundary
+
+Ledger-core is a low-level financial ledger engine, not a complete bank workflow or jurisdiction-specific accounting package. The engine guarantees balanced and atomic journal posting, account/currency constraints, idempotency, immutable history, holds, reversals, durable command processing, and writer fencing. Banks and integrators compose product, treasury, accounting-policy, valuation-schedule, fee, interest, and regulatory workflows outside the mandatory engine contract.
+
+The existing `post_fx_transaction` and `revalue_fx_transaction` commands are optional convenience/reference workflows. Their clearing-account conventions and revaluation lifecycle are not universal accounting rules and must not be expanded into mandatory engine behavior. Generic journal posting and adjustment transactions remain the underlying primitives.
+
 ## Supported Commands
 
 ### `create_account`

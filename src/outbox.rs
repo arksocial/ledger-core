@@ -7,6 +7,7 @@ use lapin::{
     options::{BasicPublishOptions, ConfirmSelectOptions},
     BasicProperties, Channel, Connection, ConnectionProperties,
 };
+use sqlx::{Connection as _, PgConnection};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -17,6 +18,20 @@ use crate::resilience::{CircuitBreaker, WriterControl};
 
 const RELAY_LATENCY_SAMPLES: usize = 4_096;
 const RELAY_METRICS_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const RELAY_LEADERSHIP_LOCK_KEY: i64 = 0x4c45_4447_4552_5f01;
+
+pub async fn try_acquire_relay_guard(database_url: &str) -> anyhow::Result<Option<PgConnection>> {
+    let mut connection = PgConnection::connect(database_url).await?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(RELAY_LEADERSHIP_LOCK_KEY)
+        .fetch_one(&mut connection)
+        .await?;
+    if acquired {
+        Ok(Some(connection))
+    } else {
+        Ok(None)
+    }
+}
 
 #[derive(Default)]
 struct PhaseLatency {
@@ -242,6 +257,7 @@ pub async fn run_relay(
     breaker: CircuitBreaker,
 ) {
     let mut phase_metrics = RelayPhaseMetrics::new(config.relay_phase_metrics);
+    let mut standby_logged = false;
     loop {
         if control.is_paused() || breaker.is_open() {
             sleep_with_metrics(
@@ -251,9 +267,38 @@ pub async fn run_relay(
             .await;
             continue;
         }
-        if let Err(err) =
-            run_connection(&config, &repo, &control, &breaker, &mut phase_metrics).await
-        {
+        let guard = match try_acquire_relay_guard(&config.database_url).await {
+            Ok(Some(guard)) => {
+                standby_logged = false;
+                guard
+            }
+            Ok(None) => {
+                if !standby_logged {
+                    info!("outbox relay standby: another relay instance holds the leadership lock");
+                    standby_logged = true;
+                }
+                sleep_with_metrics(
+                    Duration::from_millis(config.outbox_poll_ms.max(10)),
+                    &mut phase_metrics,
+                )
+                .await;
+                continue;
+            }
+            Err(err) => {
+                breaker.record_failure();
+                warn!(error = %err, "failed to acquire relay leadership lock; retrying");
+                sleep_with_metrics(
+                    Duration::from_millis(config.outbox_poll_ms.max(10)),
+                    &mut phase_metrics,
+                )
+                .await;
+                continue;
+            }
+        };
+        let result =
+            run_connection(&config, &repo, &control, &breaker, &mut phase_metrics).await;
+        drop(guard);
+        if let Err(err) = result {
             breaker.record_failure();
             warn!(error = %err, "outbox relay disconnected; retrying");
             sleep_with_metrics(

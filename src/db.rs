@@ -827,6 +827,212 @@ impl LedgerRepository {
             let payload_hash: Option<Uuid> = row.get("payload_hash");
             transactions.insert(key, (id, payload_hash));
         }
+        let command_ids: Vec<Uuid> = parsed_commands
+            .iter()
+            .map(|parsed| parsed.envelope.command_id)
+            .collect();
+        let mut unique_command_ids = HashSet::with_capacity(command_ids.len());
+        let has_dup_command_id = command_ids.iter().any(|id| !unique_command_ids.insert(*id));
+        let receipt_rows = if command_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query("SELECT command_id FROM command_receipts WHERE command_id = ANY($1)")
+                .bind(&command_ids)
+                .fetch_all(&mut **tx)
+                .await?
+        };
+        let can_bulk_fast_path =
+            !has_dup_command_id && receipt_rows.is_empty() && transactions.is_empty();
+
+        if can_bulk_fast_path {
+            let mut bulk_accounts = accounts.clone();
+            let mut seen_idem_keys = HashSet::with_capacity(parsed_commands.len());
+            let mut tx_ids = Vec::with_capacity(parsed_commands.len());
+            let mut tx_keys = Vec::with_capacity(parsed_commands.len());
+            let mut tx_descs = Vec::with_capacity(parsed_commands.len());
+            let mut tx_metas = Vec::with_capacity(parsed_commands.len());
+            let mut tx_payload_hashes = Vec::with_capacity(parsed_commands.len());
+            let mut ent_tx_ids = Vec::with_capacity(parsed_commands.len() * 2);
+            let mut ent_acct_ids = Vec::with_capacity(parsed_commands.len() * 2);
+            let mut ent_currencies = Vec::with_capacity(parsed_commands.len() * 2);
+            let mut ent_amounts = Vec::with_capacity(parsed_commands.len() * 2);
+            let mut ent_balances_after = Vec::with_capacity(parsed_commands.len() * 2);
+            let mut rcpt_cmd_ids = Vec::with_capacity(parsed_commands.len());
+            let mut rcpt_cmd_types = Vec::with_capacity(parsed_commands.len());
+            let mut rcpt_payload_hashes = Vec::with_capacity(parsed_commands.len());
+            let mut rcpt_results = Vec::with_capacity(parsed_commands.len());
+            let mut results = Vec::with_capacity(parsed_commands.len());
+            let mut all_valid = true;
+
+            for parsed in parsed_commands {
+                let LedgerCommand::PostTransaction(cmd) = &parsed.envelope.command else {
+                    all_valid = false;
+                    break;
+                };
+                if !seen_idem_keys.insert(cmd.idempotency_key.as_str()) {
+                    all_valid = false;
+                    break;
+                }
+                if cmd.validate().is_err() {
+                    all_valid = false;
+                    break;
+                }
+                let mut touched: HashMap<&str, (i64, i64)> = HashMap::new();
+                let mut item_valid = true;
+                for entry in &cmd.entries {
+                    let Some(state) = bulk_accounts.get_mut(entry.account_code.as_str()) else {
+                        item_valid = false;
+                        break;
+                    };
+                    if state.currency != cmd.currency {
+                        item_valid = false;
+                        break;
+                    }
+                    if state.status != "active" {
+                        item_valid = false;
+                        break;
+                    }
+                    let Some(next_balance) = state.balance.checked_add(entry.amount) else {
+                        item_valid = false;
+                        break;
+                    };
+                    if entry.amount < 0 && !state.allow_negative {
+                        let available = state.balance - state.held_balance;
+                        if available + entry.amount < 0 {
+                            item_valid = false;
+                            break;
+                        }
+                    }
+                    touched
+                        .entry(entry.account_code.as_str())
+                        .or_insert((state.balance, state.dirty_bumps));
+                    state.balance = next_balance;
+                    state.dirty_bumps += 1;
+                }
+                if !item_valid {
+                    all_valid = false;
+                    break;
+                }
+                let tx_id = Uuid::now_v7();
+                let tx_payload_hash = idempotency_hash("post_transaction", cmd)?;
+                tx_ids.push(tx_id);
+                tx_keys.push(cmd.idempotency_key.clone());
+                tx_descs.push(cmd.description.clone());
+                tx_metas.push(cmd.metadata.clone());
+                tx_payload_hashes.push(tx_payload_hash);
+
+                // Recompute balance_after in entry order from saved starting balances.
+                let mut running: HashMap<&str, i64> = touched
+                    .iter()
+                    .map(|(&code, &(start_bal, _))| (code, start_bal))
+                    .collect();
+                for entry in &cmd.entries {
+                    let state = bulk_accounts.get(entry.account_code.as_str()).unwrap();
+                    let cur = running.get_mut(entry.account_code.as_str()).unwrap();
+                    *cur += entry.amount;
+                    ent_tx_ids.push(tx_id);
+                    ent_acct_ids.push(state.id);
+                    ent_currencies.push(cmd.currency.clone());
+                    ent_amounts.push(entry.amount);
+                    ent_balances_after.push(*cur);
+                }
+
+                let outcome = CommandOutcome::Posted(PostedTransaction {
+                    transaction_id: tx_id,
+                    idempotency_key: cmd.idempotency_key.clone(),
+                    entry_count: cmd.entries.len(),
+                    replayed: false,
+                });
+                let result_value = serde_json::to_value(&outcome)?;
+                rcpt_cmd_ids.push(parsed.envelope.command_id);
+                rcpt_cmd_types.push(command_type(&parsed.envelope.command));
+                rcpt_payload_hashes.push(parsed.payload_hash);
+                rcpt_results.push(result_value);
+                results.push(Ok(CommandExecution {
+                    outcome,
+                    replayed: false,
+                }));
+            }
+
+            if all_valid && !tx_ids.is_empty() {
+                sqlx::query(
+                    r#"
+                    INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash)
+                    SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::uuid[])
+                    "#,
+                )
+                .bind(&tx_ids)
+                .bind(&tx_keys)
+                .bind(&tx_descs)
+                .bind(&tx_metas)
+                .bind(&tx_payload_hashes)
+                .execute(&mut **tx)
+                .await?;
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after)
+                    SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::bigint[], $5::bigint[])
+                    "#,
+                )
+                .bind(&ent_tx_ids)
+                .bind(&ent_acct_ids)
+                .bind(&ent_currencies)
+                .bind(&ent_amounts)
+                .bind(&ent_balances_after)
+                .execute(&mut **tx)
+                .await?;
+
+                let mut upd_ids: Vec<Uuid> = Vec::new();
+                let mut upd_bals: Vec<i64> = Vec::new();
+                let mut upd_bumps: Vec<i64> = Vec::new();
+                for state in bulk_accounts.values() {
+                    if state.dirty_bumps > 0 {
+                        upd_ids.push(state.id);
+                        upd_bals.push(state.balance);
+                        upd_bumps.push(state.dirty_bumps);
+                    }
+                }
+                if !upd_ids.is_empty() {
+                    sqlx::query(
+                        r#"
+                        UPDATE accounts AS a
+                        SET balance = v.balance,
+                            version = a.version + v.bumps
+                        FROM UNNEST($1::uuid[], $2::bigint[], $3::bigint[]) AS v(id, balance, bumps)
+                        WHERE a.id = v.id
+                        "#,
+                    )
+                    .bind(&upd_ids)
+                    .bind(&upd_bals)
+                    .bind(&upd_bumps)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO command_receipts (command_id, command_type, payload_hash, status, result)
+                    SELECT id, ctype, phash, 'succeeded', res
+                    FROM UNNEST($1::uuid[], $2::text[], $3::uuid[], $4::jsonb[]) AS v(id, ctype, phash, res)
+                    "#,
+                )
+                .bind(&rcpt_cmd_ids)
+                .bind(&rcpt_cmd_types)
+                .bind(&rcpt_payload_hashes)
+                .bind(&rcpt_results)
+                .execute(&mut **tx)
+                .await?;
+
+                sqlx::query("DELETE FROM command_attempts WHERE command_id = ANY($1)")
+                    .bind(&rcpt_cmd_ids)
+                    .execute(&mut **tx)
+                    .await?;
+
+                return Ok(results);
+            }
+        }
+
         let mut cache = BatchReadCache {
             accounts,
             transactions,

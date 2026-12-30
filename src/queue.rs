@@ -318,6 +318,7 @@ async fn run_writer(
                 return Err(LedgerError::Transient("RabbitMQ consumer stopped".into()));
             }
         };
+        let fetch_started = Instant::now();
         let first = parse_pending_delivery(first, &metrics);
         let mut batch = vec![first];
 
@@ -343,6 +344,7 @@ async fn run_writer(
                 }
             }
         }
+        let fetch_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
 
         if writer_control.is_paused() || breaker.is_open() {
             for pending in &batch {
@@ -360,6 +362,8 @@ async fn run_writer(
                 )
             });
         if !can_batch {
+            let batch_len = batch.len();
+            let exec_started = Instant::now();
             process_single_batch(
                 config,
                 &repo,
@@ -369,9 +373,18 @@ async fn run_writer(
                 batch,
             )
             .await?;
+            info!(
+                target: "ledger_core::queue::phase_metrics",
+                batch_len,
+                batched = false,
+                fetch_ms = %format!("{fetch_ms:.3}"),
+                exec_ms = %format!("{:.3}", exec_started.elapsed().as_secs_f64() * 1000.0),
+                "consumer batch finished"
+            );
             continue;
         }
 
+        let batch_len = batch.len();
         let parsed_commands: Vec<commands::ParsedCommand> = batch
             .iter()
             .map(|pending| {
@@ -381,14 +394,17 @@ async fn run_writer(
                     .expect("batch deliveries must be parsed")
             })
             .collect();
+        let db_started = Instant::now();
         match repo.execute_post_transaction_batch(&parsed_commands).await {
             Ok(results) => {
+                let db_ms = db_started.elapsed().as_secs_f64() * 1000.0;
                 if results.len() != batch.len() {
                     for pending in &batch {
                         nack(&pending.delivery, true).await?;
                     }
                     return Err(LedgerError::Transient("batch result count mismatch".into()));
                 }
+                let ack_started = Instant::now();
                 if results.iter().all(|result| result.is_ok()) {
                     let mut last_delivery = None;
                     for (pending, result) in batch.into_iter().zip(results) {
@@ -417,6 +433,16 @@ async fn run_writer(
                         complete_batch_delivery(&metrics, &breaker, pending, result).await?;
                     }
                 }
+                let ack_ms = ack_started.elapsed().as_secs_f64() * 1000.0;
+                info!(
+                    target: "ledger_core::queue::phase_metrics",
+                    batch_len,
+                    batched = true,
+                    fetch_ms = %format!("{fetch_ms:.3}"),
+                    db_ms = %format!("{db_ms:.3}"),
+                    ack_ms = %format!("{ack_ms:.3}"),
+                    "consumer batch finished"
+                );
             }
             Err(err) if err.is_writer_leadership() => {
                 for pending in &batch {

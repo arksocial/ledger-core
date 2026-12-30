@@ -1,44 +1,66 @@
 # Sequencing policies addendum
 
-Status: **proposed design only; not approved for implementation**.
+Status: **proposed design only; not approved for implementation**. The strict-order default is recommended, but replay and terminal-skip policies require explicit approval.
 
-This addendum defines the two policy decisions required by [Consumer sequencing design](consumer-sequencing-design.md).
+This addendum defines the policy decisions required by [Consumer sequencing design](consumer-sequencing-design.md).
 
 ## Poison-message and publish-failure policy
 
 ### Classification
 
 - **Transient failures:** connection loss, timeout, ambiguous confirmation, and retryable broker or database errors. Retry with bounded exponential backoff and a finite attempt limit.
-- **Permanent publish failures:** mandatory returned/unroutable messages, invalid payloads, and confirmed nacks that cannot be retried safely. Do not retry forever.
-- **Consumer permanent failures:** retain the existing permanent receipt and DLQ behavior. The sequence watermark advances only with the durable permanent outcome.
+- **Returned, unroutable, or nacked publishes:** reconnect and validate exchange, queue, binding, and broker health before retrying. Classify them as permanent only under an explicit reviewed rule; a temporary topology problem must not become a silent skip.
+- **Invalid payloads or sequence metadata:** handle as consumer-side sequence failures with a durable sequence-level outcome. They are not relay publish failures.
+- **Consumer permanent failures:** retain a durable permanent receipt/sequence outcome. The sequence watermark advances only with that durable outcome. DLQ replay remains disabled until its ordering protocol is approved.
 
-Proposed initial limits for review are five publish attempts with bounded exponential backoff. These values are configuration proposals, not approved production settings.
+Proposed initial limits for review are five publish attempts with bounded exponential backoff. These values are configuration proposals, not approved production settings. Publish-attempt count, last error, and next retry time must be durable so a relay restart cannot reset the retry budget.
 
-### Durable skip/failure outcome
+### Durable resolution outcome
 
-After the attempt limit or a permanent publish failure, the relay must persist a durable skipped/failed outcome containing the command ID, payload hash, sequence, error classification, and attempt count. The outbox row and payload must be retained for audit and operator replay; silently deleting the row is forbidden.
+After the attempt limit or an approved permanent publish failure, the relay must persist a durable resolution outcome containing the sequence, command ID and payload hash when available, error classification, and attempt count. The outbox row and payload must be retained for audit and operator resolution; silently deleting the row is forbidden. If the payload cannot be parsed, the sequence and available raw-payload identity must still be recorded.
 
-The consumer may advance its watermark past that sequence only after the durable skipped/failed outcome is committed. The skip is an explicit operator-visible outcome, not a successful ledger execution. A best-effort DLQ publication may be attempted, but DLQ publication failure must not cause the retained outbox row or its audit record to be lost.
+The outcome must be written through a relay-owned, fenced transaction or an equivalent atomic state transition. A second relay must not be able to overwrite or resolve the same sequence concurrently. If the durable outcome cannot be persisted, the row remains pending and the consumer watermark remains blocked.
 
-If the durable outcome cannot be persisted, the row remains pending and the consumer watermark remains blocked. Operator intervention is required; the system must not silently skip the command or advance past it.
+A best-effort DLQ publication may be attempted, but DLQ publication failure must not cause the retained outbox row or its audit record to be lost. A DLQ message is not a substitute for the durable sequence outcome.
+
+### Strict-order default and terminal-skip option
+
+**Strict-order default (recommended):** retry exhaustion creates an operator-visible pending resolution and leaves the consumer watermark at the failed sequence. Later commands remain buffered and are not executed. The operator must either:
+
+1. replay the command at that same sequence before the watermark advances, or
+2. approve a terminal skip and any required compensation before the watermark advances.
+
+**Terminal-skip option (separate approval required):** if the business explicitly accepts a terminal skip, the consumer may advance the watermark only after the durable approved terminal outcome is committed. The consumer must lock/validate that outcome and advance the watermark atomically with its resolution state. Later commands may then execute. Replaying the skipped command at the old sequence after advancement is forbidden.
+
+There is no automatic skip-and-replay behavior. If strict ordering is required, terminal skip must not be enabled without a separately approved compensation and replay policy.
+
+### Replay restrictions
+
+- Retaining the original command ID and payload hash is necessary for idempotency but is not sufficient for ordering.
+- Existing DLQ replay and skipped-outbox replay are disabled in sequenced mode until a replay protocol defines a new ordering position and its idempotency mapping.
+- A replay must never reuse an old sequence after the consumer watermark has advanced.
+- Any future replay protocol must define whether it creates a new sequence, how it relates to the original command ID, and how compensation or out-of-order business effects are handled.
+- Duplicate delivery handling must verify the matching durable outcome and command identity; `S < next_sequence` alone is not sufficient to acknowledge a message.
 
 ### Recovery and observability
 
-- Replay uses the original command ID and payload hash so idempotency is preserved.
-- Retry count, last error, skip reason, and skip time are recorded without logging command payloads or credentials.
-- Repeated skips and increasing outbox age must emit operational alerts.
-- A skipped command requires an explicit operator replay decision; it is not automatically reprocessed.
+- Retry count, last error, resolution reason, resolution time, and operator decision are recorded without logging command payloads or credentials.
+- Repeated retries, pending resolutions, terminal skips, and increasing outbox age must emit operational alerts.
+- A skipped command requires an explicit operator decision; it is not automatically reprocessed.
+- Metrics must cover publish attempts, retry exhaustion, pending resolutions, terminal skips, watermark blockage, and reorder-buffer occupancy.
 
 ## Legacy-message drain and compatibility policy
 
-### Cutover
+### Cutover and reconciliation
 
-1. Stop old producers and consumers and drain the RabbitMQ queue and pending outbox work before enabling sequenced consumption.
-2. Apply the sequence migration and backfill during the controlled window.
-3. Deploy the sequenced relay and sequenced consumer together. Do not run old and new consumers concurrently against the same queue.
-4. Verify that no unsequenced messages remain before enabling the reorder buffer.
+1. Stop intake, old producers, consumers, and relays; drain the RabbitMQ queue and pending outbox work.
+2. Reconcile every existing outbox row with its receipt and ledger state. Classify it as resolved success, resolved permanent failure, pending execution, or unknown/inconsistent. Unknown rows block cutover for operator review.
+3. Apply the sequence migration and backfill during the controlled window. Assign contiguous sequences and create a durable resolution outcome for every assigned sequence.
+4. Initialize `consumer_state.next_sequence` to the first unresolved sequence, or to the maximum assigned sequence plus one when all existing rows are resolved.
+5. Deploy the sequenced relay and sequenced consumer together. Do not run old and new consumers concurrently against the same queue.
+6. Verify that no unsequenced messages remain before enabling the reorder buffer.
 
-Existing sent rows are not republished. Existing pending rows receive sequences through the migration and are published with sequence metadata.
+Existing sent rows are not blindly republished. A `sent` status alone does not prove execution; the reconciliation must establish whether the command actually completed. Existing pending rows selected for execution receive sequences through the migration and are published with sequence metadata.
 
 ### Unsequenced producers
 
@@ -46,18 +68,25 @@ Direct RabbitMQ producers and benchmarks that do not emit sequence metadata must
 
 ### Rollback
 
-Roll forward is preferred. If rollback is necessary, drain sequenced messages and restore a compatible schema and consumer before resuming old producers. Do not resume mixed old and new consumers or discard sequenced messages.
+Roll forward is preferred. If rollback is necessary, drain sequenced messages and restore a compatible schema and consumer before resuming old producers. Do not resume mixed old and new consumers or discard sequenced messages. Rollback must preserve the durable sequence outcomes and watermark; it must not reintroduce unsequenced execution.
 
 ## Verification required before implementation
 
-- Retry exhaustion produces a durable skipped/failed outcome and preserves the original command for replay.
+- Duplicate command IDs and changed payloads do not consume committed sequence values.
+- Retry exhaustion survives relay restart and produces a durable resolution outcome while preserving the original command for operator review.
 - Failure to persist that outcome leaves the row pending and the watermark blocked.
-- Permanent consumer failures retain existing receipt and DLQ behavior.
-- Queue drain, legacy producer rejection, rolling upgrade, and rollback drills preserve ordering and idempotency.
-- Metrics and alerts cover retry exhaustion, skips, and increasing outbox age.
+- Missing sequences are resolved through the durable outcome path; malformed payloads and sequence headers cannot silently advance the watermark.
+- Strict-order mode prevents later execution until operator resolution; terminal-skip mode requires explicit approval and forbids old-sequence replay.
+- Existing DLQ replay and skipped-command replay are rejected until their ordering protocol is approved.
+- Permanent consumer failures retain durable receipts and the approved DLQ behavior.
+- Migration correctly handles resolved, pending, and inconsistent legacy rows and initializes the watermark without duplicate or omitted execution.
+- Queue drain, legacy producer rejection, rolling upgrade, relay takeover, and rollback drills preserve ordering and idempotency.
+- Metrics and alerts cover retry exhaustion, pending resolutions, skips, watermark blockage, and increasing outbox age.
 
 ## Approval gates
 
-1. Approve the retry limits, durable skip semantics, and operator replay behavior.
-2. Approve the queue drain, unsequenced-producer, and rollback policies.
-3. Approve implementation and failure-injection testing only after these policies are accepted.
+1. Approve the retry limits, durable publish-attempt tracking, and relay fencing.
+2. Select and approve strict-order blocking versus terminal-skip semantics, including operator resolution and compensation.
+3. Approve the DLQ replay and skipped-command replay protocol, or keep replay disabled.
+4. Approve the queue drain, legacy reconciliation, initial-watermark migration, unsequenced-producer, and rollback policies.
+5. Approve implementation and failure-injection testing only after these policies are accepted.

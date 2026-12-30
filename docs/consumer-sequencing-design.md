@@ -82,10 +82,10 @@ This atomicity is essential: if the process crashes after ledger commit but befo
 For each delivery with sequence `S`:
 
 - **`S < next_sequence`:** acknowledge only after verifying a matching durable terminal outcome and command ID/payload hash. If the outcome is missing, inconsistent, or replay is pending, do not execute or acknowledge it as an ordinary duplicate; route it to the approved operator-resolution path.
-- **`S > next_sequence`:** store the delivery in the reorder buffer without acknowledging it. Do not execute it until all preceding sequences have durable outcomes.
-- **`S == next_sequence`:** first check the durable resolution for `S`. If a pending resolution exists, do not execute automatically; wait for the explicit same-sequence `replay_requested` state or an approved terminal-skip outcome. If replay is requested, verify the command identity and execute through the existing command path. Otherwise execute normally, or persist a durable sequence-level failure outcome for an invalid payload/header. Commit the ledger outcome, receipt or sequence outcome, and watermark advance atomically before acknowledging or dead-lettering the delivery. Continue with any buffered consecutive sequences in order.
+- **`S > next_sequence`:** verify the command ID/payload hash against the retained outbox row before storing the delivery in the reorder buffer without acknowledging it. Do not execute it until all preceding sequences have durable outcomes. When the buffer is full, publish a confirmed copy to the queue tail and acknowledge the original only after that copy is durable; this applies backpressure without requeueing the future delivery ahead of the missing sequence. The consumer keeps prefetch above the buffer count and drains buffered deliveries that become late after the watermark advances.
+- **`S == next_sequence`:** first check the durable resolution for `S`. If a pending resolution exists, do not execute automatically; wait for the explicit same-sequence `replay_requested` state or an approved terminal-skip outcome. If replay is requested, verify the command identity and execute through the existing command path. Otherwise execute normally. An invalid payload receives a terminal outcome only when its raw bytes exactly match the retained outbox payload; an unverified payload becomes pending and leaves the watermark blocked. Commit the ledger outcome, receipt or sequence outcome, and watermark advance atomically before acknowledging or dead-lettering the delivery. Continue with any buffered consecutive sequences in order.
 
-The reorder buffer is bounded by both delivery count and approximate bytes. When full, prefer stopping consumption to apply broker backpressure. Any nack/requeue fallback must be bounded and must not cause an immediate redelivery loop; never drop a sequence or grow the buffer without limit.
+The reorder buffer is bounded by both delivery count and approximate bytes. Confirmed tail republication with bounded backoff is the overflow path; it must never drop a sequence, grow the buffer without limit, or cause an immediate redelivery loop. Duplicate deliveries are acknowledged only after their identity matches the retained outbox row or durable terminal outcome.
 
 The existing regular-post consumer batch path may process only consecutive sequenced regular-post commands. It must preserve per-command outcomes and advance the watermark atomically with the batch outcome. Mixed command types and incomplete sequences use the sequential path.
 
@@ -97,7 +97,7 @@ The existing regular-post consumer batch path may process only consecutive seque
 | Retry exhaustion or permanent publish failure | Apply the approved poison-message policy. The strict-order default leaves the watermark blocked pending operator resolution. |
 | Transient command failure | Leave the watermark unchanged and negatively acknowledge/requeue the delivery for bounded retry. |
 | Permanent command failure | Commit the durable permanent receipt/sequence outcome and advance the watermark atomically, then route/acknowledge according to the approved DLQ policy. DLQ replay remains disabled until its ordering protocol is approved. |
-| Invalid payload or sequence header | Persist a durable sequence-level outcome before advancing the watermark. If the outcome cannot be persisted, leave the delivery unresolved and block the watermark. |
+| Invalid payload or sequence header | For a payload, commit `failed_permanent` and advance only when the raw bytes exactly match the retained outbox payload. Otherwise mark the sequence pending and leave the watermark blocked for operator resolution. Missing or malformed sequence headers are rejected without executing or advancing. If the outcome cannot be persisted, leave the delivery unresolved and block the watermark. |
 | Missing sequence | The consumer checks the durable outcome for `next_sequence`. If none exists, it remains blocked and alerts; later deliveries stay bounded in the reorder buffer. |
 | Consumer crash before commit | Watermark and ledger state remain unchanged; redelivery retries the command. |
 | Consumer crash after commit before ack | Watermark and ledger state are already committed; redelivery is handled idempotently and acknowledged without another effect. |
@@ -127,6 +127,8 @@ Add integration and failure-injection coverage for:
 
 - Concurrent enqueue allocation, duplicate command IDs, changed payloads, and rollback without committed sequence gaps.
 - Out-of-order delivery buffering, duplicate delivery, and late delivery without a matching durable outcome.
+- Future-delivery identity mismatches, prefetch-one buffer saturation with confirmed tail republication, and buffered late-delivery draining after writer restart.
+- Unverified malformed payloads blocking for operator resolution, exact retained malformed payloads receiving terminal outcomes, and replay retry-budget reset after transient failures.
 - Confirmation failure at `N` with later messages already published; verify no later ledger effect until `N` resolves.
 - Retry exhaustion across relay restarts, durable publish-attempt state, and relay leader takeover.
 - Missing-sequence resolution, malformed payload/header handling, and failure to persist a sequence outcome.

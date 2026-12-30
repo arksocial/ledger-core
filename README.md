@@ -212,7 +212,7 @@ During an upgrade, drain old unfenced consumers before starting fenced instances
 
 `SEQUENCING_ENABLED` defaults to `false`, preserving the existing compatibility consumer and raw-producer behavior. When enabled, migration `0014_command_sequencing.sql` allocates contiguous sequences transactionally, backfills existing rows, initializes the consumer watermark, and creates independent relay leadership and durable publish-attempt state. The relay still uses sequential publisher confirmations and adds `x-ledger-sequence` to each message; confirmation pipelining is not enabled.
 
-The sequenced consumer uses a bounded in-memory reorder buffer and executes sequentially. It commits each ledger outcome, receipt or resolution, and `consumer_state.next_sequence` update atomically. Pending resolutions block automatic publication and execution until the explicit same-sequence replay protocol completes. Retry exhaustion leaves the watermark blocked for operator action. Terminal skip and existing DLQ/skipped-outbox replay are not enabled.
+The sequenced consumer uses a bounded in-memory reorder buffer and executes sequentially. It validates future deliveries against the retained outbox identity, uses confirmed tail republication when the buffer is full, and drains late buffered deliveries after watermark advancement. It commits each ledger outcome, receipt or resolution, and `consumer_state.next_sequence` update atomically. Pending resolutions block automatic publication and execution until the explicit same-sequence replay protocol completes. Retry exhaustion leaves the watermark blocked for operator action; unverified malformed payloads also remain pending rather than skipping a command. Terminal skip and existing DLQ/skipped-outbox replay are not enabled.
 
 Use `POST /sequence/replay` with the current sequence, matching command ID, and `{"confirm":true}` to request a controlled replay. Repeating the request while it is `replay_requested` is idempotent; after the watermark advances, the same sequence is rejected. Rollout requires draining old producers/consumers, reconciling existing outbox rows and receipts, and deploying sequenced producers and consumers together.
 
@@ -221,7 +221,7 @@ Use `POST /sequence/replay` with the current sequence, matching command ID, and 
 `GET /metrics` preserves the existing `queue` and `dlq` objects and adds an `operational` object. Its counters are process-local and reset when the engine restarts:
 
 - `commands_received`, `commands_succeeded`, `commands_failed`, `commands_failed_permanent`, and `commands_failed_transient` count consumer delivery attempts.
-- `invalid_payloads` counts malformed JSON deliveries; these are also permanent failures.
+- `invalid_payloads` counts malformed JSON deliveries; their sequence resolution depends on retained-payload verification and may be pending rather than permanent.
 - `dlq_replayed` counts messages whose confirmed replay publish and DLQ acknowledgement completed.
 - `error_rate` is `commands_failed / commands_received`, or `0` before any commands are received.
 - `processing_latency` contains `count`, `total_ms`, `average_ms`, and `max_ms`; latency values are milliseconds for completed delivery attempts, including failed attempts.

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lapin::{
-    options::{BasicPublishOptions, ConfirmSelectOptions},
+    options::{BasicGetOptions, BasicPublishOptions, ConfirmSelectOptions},
     types::{AMQPValue, FieldTable},
     BasicProperties, Channel, Connection, ConnectionProperties,
 };
@@ -256,6 +256,20 @@ async fn resolution(pool: &PgPool, sequence: i64) -> anyhow::Result<Option<Strin
     )
 }
 
+async fn wait_for_resolution(pool: &PgPool, sequence: i64, expected: &str) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if resolution(pool, sequence).await?.as_deref() == Some(expected) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for sequence {sequence} resolution {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn legacy_backfill(context: &TestContext) -> anyhow::Result<()> {
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
@@ -489,10 +503,13 @@ async fn consumer_order_and_duplicate(context: &TestContext) -> anyhow::Result<(
         .confirm_select(ConfirmSelectOptions::default())
         .await?;
     publish_record(&channel, &context.config, &records[1], false).await?;
-    publish_record(&channel, &context.config, &records[0], false).await?;
     publish_record(&channel, &context.config, &records[2], false).await?;
+    publish_record(&channel, &context.config, &records[0], false).await?;
     let writer = writer(context);
-    let task = spawn_writer(context.config.clone(), writer);
+    let mut config = context.config.clone();
+    config.prefetch_count = 1;
+    config.sequence_buffer_max_count = 1;
+    let task = spawn_writer(config, writer);
     let ids: Vec<Uuid> = envelopes.iter().map(|item| item.command_id).collect();
     wait_for_receipts(&context.pool, &ids, 3).await?;
     wait_for_next(&context.pool, 4).await?;
@@ -662,12 +679,30 @@ async fn pending_replay_and_invalid_payload(context: &TestContext) -> anyhow::Re
     println!("pending_resolution_and_same_sequence_replay=ok");
 
     publish_bytes(&channel, &context.config, b"not-json", 2, false).await?;
+    wait_for_resolution(&context.pool, 2, "pending").await?;
+    wait_for_next(&context.pool, 2).await?;
+    anyhow::ensure!(
+        transaction_count(&context.pool, &format!("replay:tx:1:{}", context.database)).await? == 0,
+        "unverified payload skipped the retained command"
+    );
+    let replay = context
+        .setup
+        .request_sequence_replay(2, envelopes[1].command_id)
+        .await?;
+    admin::replay_sequence(
+        &channel,
+        &context.config.exchange_name,
+        &context.config.queue_name,
+        &replay.payload,
+        2,
+    )
+    .await?;
     wait_for_next(&context.pool, 3).await?;
     anyhow::ensure!(
-        resolution(&context.pool, 2).await?.as_deref() == Some("failed_permanent"),
-        "invalid payload did not get a durable outcome"
+        transaction_count(&context.pool, &format!("replay:tx:1:{}", context.database)).await? == 1,
+        "verified replay did not execute the retained command"
     );
-    println!("invalid_payload_sequence_outcome=ok");
+    println!("invalid_payload_requires_verified_identity=ok");
 
     let headers = FieldTable::default();
     channel
@@ -775,24 +810,283 @@ async fn retry_exhaustion_blocks_sequence(context: &TestContext) -> anyhow::Resu
     Ok(())
 }
 
+async fn legacy_rejects_mismatched_receipt(context: &TestContext) -> anyhow::Result<()> {
+    let command_id = Uuid::new_v4();
+    let outbox_hash = Uuid::new_v4();
+    let receipt_hash = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO command_outbox (command_id, command_type, payload, payload_hash, status) VALUES ($1, 'post_transaction', '{}'::jsonb, $2, 'sent')",
+    )
+    .bind(command_id)
+    .bind(outbox_hash)
+    .execute(&context.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO command_receipts (command_id, command_type, payload_hash, status) VALUES ($1, 'post_transaction', $2, 'succeeded')",
+    )
+    .bind(command_id)
+    .bind(receipt_hash)
+    .execute(&context.pool)
+    .await?;
+    let result = context.setup.run_migrations().await;
+    anyhow::ensure!(
+        result.is_err(),
+        "migration accepted a receipt with a different payload hash"
+    );
+    println!("legacy_mismatched_receipt_rejected=ok");
+    Ok(())
+}
+
+async fn future_identity_is_verified(context: &TestContext) -> anyhow::Result<()> {
+    let source = format!("identity:source:{}", context.database);
+    let destination = format!("identity:destination:{}", context.database);
+    create_account(&context.setup, source.clone()).await?;
+    create_account(&context.setup, destination.clone()).await?;
+    let first = envelope(
+        format!("identity:tx:0:{}", context.database),
+        &source,
+        &destination,
+    );
+    let second = envelope(
+        format!("identity:tx:1:{}", context.database),
+        &source,
+        &destination,
+    );
+    context.setup.enqueue_command(&first).await?;
+    context.setup.enqueue_command(&second).await?;
+    let records = context.setup.pending_outbox(10).await?;
+    anyhow::ensure!(records.len() == 2, "expected two identity records");
+    let wrong = envelope(
+        format!("identity:wrong:{}", context.database),
+        &source,
+        &destination,
+    );
+    let connection =
+        Connection::connect(&context.config.amqp_url, ConnectionProperties::default()).await?;
+    let channel = connection.create_channel().await?;
+    queue::setup_topology(&channel, &context.config).await?;
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await?;
+    publish_bytes(
+        &channel,
+        &context.config,
+        &serde_json::to_vec(&wrong)?,
+        records[1].sequence,
+        false,
+    )
+    .await?;
+    publish_record(&channel, &context.config, &records[1], false).await?;
+    publish_record(&channel, &context.config, &records[0], false).await?;
+    let task = spawn_writer(context.config.clone(), writer(context));
+    let ids = [first.command_id, second.command_id];
+    wait_for_receipts(&context.pool, &ids, 2).await?;
+    wait_for_next(&context.pool, 3).await?;
+    anyhow::ensure!(
+        transaction_count(
+            &context.pool,
+            &format!("identity:wrong:{}", context.database)
+        )
+        .await?
+            == 0,
+        "mismatched future payload executed"
+    );
+    task.abort();
+    let _ = task.await;
+    println!("future_identity_is_verified=ok");
+    Ok(())
+}
+
+async fn retained_invalid_payload_gets_terminal_outcome(
+    context: &TestContext,
+) -> anyhow::Result<()> {
+    let item = envelope(
+        format!("retained-invalid:tx:{}", context.database),
+        "retained-invalid:source",
+        "retained-invalid:destination",
+    );
+    context.setup.enqueue_command(&item).await?;
+    sqlx::query("UPDATE command_outbox SET payload = $2 WHERE command_id = $1")
+        .bind(item.command_id)
+        .bind(serde_json::json!({ "command_id": item.command_id }))
+        .execute(&context.pool)
+        .await?;
+    let records = context.setup.pending_outbox(10).await?;
+    anyhow::ensure!(records.len() == 1, "expected one retained invalid record");
+    let connection =
+        Connection::connect(&context.config.amqp_url, ConnectionProperties::default()).await?;
+    let channel = connection.create_channel().await?;
+    queue::setup_topology(&channel, &context.config).await?;
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await?;
+    let task = spawn_writer(context.config.clone(), writer(context));
+    publish_record(&channel, &context.config, &records[0], false).await?;
+    wait_for_next(&context.pool, 2).await?;
+    anyhow::ensure!(
+        resolution(&context.pool, 1).await?.as_deref() == Some("failed_permanent"),
+        "retained invalid payload did not receive a terminal outcome"
+    );
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM command_receipts WHERE command_id = $1")
+            .bind(item.command_id)
+            .fetch_one(&context.pool)
+            .await?;
+    anyhow::ensure!(receipts == 0, "invalid payload created a command receipt");
+    task.abort();
+    let _ = task.await;
+    println!("retained_invalid_payload_terminal=ok");
+    Ok(())
+}
+
+async fn replay_retry_budget_is_reset(context: &TestContext) -> anyhow::Result<()> {
+    let item = envelope(
+        format!("retry-state:tx:{}", context.database),
+        "retry-state:source",
+        "retry-state:destination",
+    );
+    context.setup.enqueue_command(&item).await?;
+    sqlx::query(
+        "INSERT INTO command_attempts (command_id, attempt_count, last_error) VALUES ($1, 5, 'injected')",
+    )
+    .bind(item.command_id)
+    .execute(&context.pool)
+    .await?;
+    sqlx::query("UPDATE command_outbox SET resolution_status = 'pending' WHERE command_id = $1")
+        .bind(item.command_id)
+        .execute(&context.pool)
+        .await?;
+    let repo = writer(context);
+    repo.acquire_writer_leadership().await?;
+    repo.request_sequence_replay(1, item.command_id).await?;
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT attempt_count FROM command_attempts WHERE command_id = $1")
+            .bind(item.command_id)
+            .fetch_optional(&context.pool)
+            .await?
+            .unwrap_or(0);
+    anyhow::ensure!(attempts == 0, "replay request retained exhausted retries");
+    repo.record_command_attempt(item.command_id, &LedgerError::Transient("injected".into()))
+        .await?;
+    repo.mark_sequence_pending(1, item.command_id, "injected")
+        .await?;
+    anyhow::ensure!(
+        resolution(&context.pool, 1).await?.as_deref() == Some("pending"),
+        "replay failure did not return to pending"
+    );
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT attempt_count FROM command_attempts WHERE command_id = $1")
+            .bind(item.command_id)
+            .fetch_optional(&context.pool)
+            .await?
+            .unwrap_or(0);
+    anyhow::ensure!(attempts == 0, "pending transition retained retry budget");
+    repo.request_sequence_replay(1, item.command_id).await?;
+    repo.release_writer_leadership().await?;
+    println!("replay_retry_budget_reset=ok");
+    Ok(())
+}
+
+async fn late_buffered_delivery_is_drained(context: &TestContext) -> anyhow::Result<()> {
+    let source = format!("late-buffer:source:{}", context.database);
+    let destination = format!("late-buffer:destination:{}", context.database);
+    create_account(&context.setup, source.clone()).await?;
+    create_account(&context.setup, destination.clone()).await?;
+    let first = envelope(
+        format!("late-buffer:tx:0:{}", context.database),
+        &source,
+        &destination,
+    );
+    let second = envelope(
+        format!("late-buffer:tx:1:{}", context.database),
+        &source,
+        &destination,
+    );
+    context.setup.enqueue_command(&first).await?;
+    context.setup.enqueue_command(&second).await?;
+    let records = context.setup.pending_outbox(10).await?;
+    anyhow::ensure!(records.len() == 2, "expected two late-buffer records");
+    let connection =
+        Connection::connect(&context.config.amqp_url, ConnectionProperties::default()).await?;
+    let channel = connection.create_channel().await?;
+    queue::setup_topology(&channel, &context.config).await?;
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await?;
+    let mut config = context.config.clone();
+    config.prefetch_count = 2;
+    config.sequence_buffer_max_count = 2;
+    let task = spawn_writer(config, writer(context));
+    publish_record(&channel, &context.config, &records[1], false).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut tx = context.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO command_receipts (command_id, command_type, payload_hash, status) SELECT command_id, command_type, payload_hash, 'succeeded' FROM command_outbox WHERE sequence = 2",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE command_outbox SET resolution_status = 'succeeded' WHERE sequence = 2")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    publish_record(&channel, &context.config, &records[0], false).await?;
+    wait_for_next(&context.pool, 3).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let redelivered = channel
+        .basic_get(&context.config.queue_name, BasicGetOptions::default())
+        .await?;
+    anyhow::ensure!(
+        redelivered.is_none(),
+        "late buffered delivery was requeued after writer restart"
+    );
+    println!("late_buffered_delivery_drained=ok");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     let legacy = legacy_context("legacy").await?;
     legacy_backfill(&legacy).await?;
+    let legacy_mismatch = legacy_context("legacy_mismatch").await?;
+    legacy_rejects_mismatched_receipt(&legacy_mismatch).await?;
     let allocator = context("allocator").await?;
     allocator_and_relay_fencing(&allocator).await?;
     let order = context("order").await?;
     consumer_order_and_duplicate(&order).await?;
+    let identity = context("identity").await?;
+    future_identity_is_verified(&identity).await?;
     let pipeline = context("pipeline").await?;
     relay_to_sequenced_consumer(&pipeline).await?;
     let replay = context("replay").await?;
     pending_replay_and_invalid_payload(&replay).await?;
+    let retained_invalid = context("retained_invalid").await?;
+    retained_invalid_payload_gets_terminal_outcome(&retained_invalid).await?;
     let reconcile = context("reconcile").await?;
     receipt_reconciles_pending_sequence(&reconcile).await?;
     let retry = context("retry").await?;
     retry_exhaustion_blocks_sequence(&retry).await?;
-    for context in [legacy, allocator, order, pipeline, replay, reconcile, retry] {
+    let retry_state = context("retry_state").await?;
+    replay_retry_budget_is_reset(&retry_state).await?;
+    let late_buffer = context("late_buffer").await?;
+    late_buffered_delivery_is_drained(&late_buffer).await?;
+    for context in [
+        legacy,
+        legacy_mismatch,
+        allocator,
+        order,
+        identity,
+        pipeline,
+        replay,
+        retained_invalid,
+        reconcile,
+        retry,
+        retry_state,
+        late_buffer,
+    ] {
         context.pool.close().await;
         let status = Command::new("sudo")
             .args([

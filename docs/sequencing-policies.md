@@ -10,14 +10,14 @@ This addendum defines the policy decisions required by [Consumer sequencing desi
 
 - **Transient failures:** connection loss, timeout, ambiguous confirmation, and retryable broker or database errors. Retry with bounded exponential backoff and a finite attempt limit.
 - **Returned, unroutable, or nacked publishes:** reconnect and validate exchange, queue, binding, and broker health before retrying. Classify them as permanent only under an explicit reviewed rule; a temporary topology problem must not become a silent skip.
-- **Invalid payloads or sequence metadata:** handle as consumer-side sequence failures with a durable sequence-level outcome. They are not relay publish failures.
+- **Invalid payloads or sequence metadata:** handle as consumer-side sequence failures with a durable sequence-level outcome. They are not relay publish failures. A malformed payload may receive `failed_permanent` only when its raw bytes exactly match the retained outbox payload; a mismatched or unverifiable payload becomes `pending` and blocks the watermark for operator resolution. Missing or malformed sequence headers are rejected without advancing the watermark.
 - **Consumer permanent failures:** retain a durable permanent receipt/sequence outcome. The sequence watermark advances only with that durable outcome. DLQ replay remains disabled until its ordering protocol is approved.
 
 Proposed initial limits for review are five publish attempts with bounded exponential backoff. These values are configuration proposals, not approved production settings. Publish-attempt count, last error, and next retry time must be durable so a relay restart cannot reset the retry budget.
 
 ### Durable resolution outcome
 
-After the attempt limit or an approved permanent publish failure, the relay must persist a durable resolution outcome containing the sequence, command ID and payload hash when available, error classification, and attempt count. The outbox row and payload must be retained for audit and operator resolution; silently deleting the row is forbidden. If the payload cannot be parsed, the sequence and available raw-payload identity must still be recorded.
+After the attempt limit or an approved permanent publish failure, the relay must persist a durable resolution outcome containing the sequence, command ID and payload hash when available, error classification, and attempt count. The outbox row and payload must be retained for audit and operator resolution; silently deleting the row is forbidden. If the payload cannot be parsed, the consumer compares its raw bytes with the retained outbox payload: an exact match may receive a terminal sequence outcome, while a mismatch is recorded as pending without advancing the watermark.
 
 The outcome must be written through a relay-owned, fenced transaction or an equivalent atomic state transition. A second relay must not be able to overwrite or resolve the same sequence concurrently. If the durable outcome cannot be persisted, the row remains pending and the consumer watermark remains blocked.
 
@@ -44,7 +44,7 @@ This is a separate administrative protocol. It does not enable the existing DLQ 
 2. **Atomic request:** transition the resolution to `replay_requested` and make the retained outbox row eligible for controlled republishing at sequence `N`. The operation must not allocate a new sequence or change the payload. Repeating the request while it is already `replay_requested` returns the same retained record without another transition.
 3. **Controlled publication:** publish with mandatory routing and publisher confirmation using `x-ledger-sequence: N`. A crash after publication but before the state update may cause duplicate delivery; receipt and idempotency handling must prevent duplicate ledger effects.
 4. **Consumer completion:** for an operator replay, accept `S == N` only while the resolution is `replay_requested` and the command identity matches. Execute through the normal command path, then commit the ledger outcome, receipt/sequence resolution, and watermark advance atomically. After the watermark advances beyond `N`, same-sequence replay is rejected.
-5. **Failure handling:** if the request or publication fails, leave the watermark at `N` and the resolution pending or `replay_requested` for bounded retry or operator intervention. Do not automatically replay beyond the approved limits.
+5. **Failure handling:** if the request or publication fails, leave the watermark at `N` and the resolution pending or `replay_requested` for bounded retry or operator intervention. Entering `pending` or requesting a new replay resets the command retry budget so an earlier exhausted attempt cannot block the controlled replay. Do not automatically replay beyond the approved limits.
 
 ### Replay restrictions
 

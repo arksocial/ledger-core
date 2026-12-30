@@ -860,7 +860,7 @@ impl LedgerRepository {
                 .await?;
                 let next_sequence: i64 = state.get("next_sequence");
                 let row = sqlx::query(
-                    "SELECT command_id, resolution_status, resolution_error FROM command_outbox WHERE sequence = $1 FOR UPDATE",
+                    "SELECT command_id, payload_hash, resolution_status, resolution_error FROM command_outbox WHERE sequence = $1 FOR UPDATE",
                 )
                 .bind(next_sequence)
                 .fetch_optional(&mut *tx)
@@ -869,15 +869,22 @@ impl LedgerRepository {
                     return Ok(false);
                 };
                 let command_id: Uuid = row.get("command_id");
+                let payload_hash: Uuid = row.get("payload_hash");
                 let resolution: Option<String> = row.get("resolution_status");
                 let receipt = sqlx::query(
-                    "SELECT status, error FROM command_receipts WHERE command_id = $1 FOR UPDATE",
+                    "SELECT payload_hash, status, error FROM command_receipts WHERE command_id = $1 FOR UPDATE",
                 )
                 .bind(command_id)
                 .fetch_optional(&mut *tx)
                 .await?;
                 let terminal: Option<(String, Option<String>)> = match receipt {
                     Some(receipt) => {
+                        let receipt_hash: Uuid = receipt.get("payload_hash");
+                        if receipt_hash != payload_hash {
+                            return Err(LedgerError::Validation(
+                                "sequence receipt identity does not match the outbox row".into(),
+                            ));
+                        }
                         let status: String = receipt.get("status");
                         match status.as_str() {
                             "succeeded" => Some(("succeeded".into(), None)),
@@ -949,7 +956,12 @@ impl LedgerRepository {
         Ok(advanced)
     }
 
-    pub async fn fail_sequence(&self, sequence: i64, error: &str) -> Result<(), LedgerError> {
+    pub async fn resolve_invalid_sequence(
+        &self,
+        sequence: i64,
+        raw_payload: &[u8],
+        error: &str,
+    ) -> Result<(), LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = async {
             let state = sqlx::query(
@@ -964,7 +976,7 @@ impl LedgerRepository {
                 ));
             }
             let row = sqlx::query(
-                "SELECT command_id FROM command_outbox WHERE sequence = $1 FOR UPDATE",
+                "SELECT command_id, payload, resolution_status FROM command_outbox WHERE sequence = $1 FOR UPDATE",
             )
             .bind(sequence)
             .fetch_optional(&mut *tx)
@@ -973,14 +985,44 @@ impl LedgerRepository {
                 return Err(LedgerError::Transient("sequence is missing".into()));
             };
             let command_id: Uuid = row.get("command_id");
-            self.finalize_sequence_tx(
-                &mut tx,
-                sequence,
-                command_id,
-                "failed_permanent",
-                Some(error),
-            )
-            .await
+            let resolution: Option<String> = row.get("resolution_status");
+            if !matches!(resolution.as_deref(), None | Some("replay_requested")) {
+                return Ok(());
+            }
+            let payload: serde_json::Value = row.get("payload");
+            if serde_json::to_vec(&payload)?.as_slice() == raw_payload {
+                self.finalize_sequence_tx(
+                    &mut tx,
+                    sequence,
+                    command_id,
+                    "failed_permanent",
+                    Some(error),
+                )
+                .await?;
+            } else {
+                let updated = sqlx::query(
+                    r#"
+                    UPDATE command_outbox
+                    SET resolution_status = 'pending',
+                        resolution_error = $3,
+                        resolution_updated_at = NOW()
+                    WHERE sequence = $1
+                      AND command_id = $2
+                      AND (resolution_status IS NULL OR resolution_status = 'replay_requested')
+                    "#,
+                )
+                .bind(sequence)
+                .bind(command_id)
+                .bind(error)
+                .execute(&mut *tx)
+                .await?;
+                if updated.rows_affected() != 1 {
+                    return Err(LedgerError::Validation(
+                        "sequence is not eligible for a pending resolution".into(),
+                    ));
+                }
+            }
+            Ok(())
         }
         .await;
         match result {
@@ -1002,33 +1044,35 @@ impl LedgerRepository {
         error: &str,
     ) -> Result<(), LedgerError> {
         let mut tx = self.begin_write_tx().await?;
-        let result = sqlx::query(
-            r#"
-            UPDATE command_outbox
-            SET resolution_status = 'pending',
-                resolution_error = $3,
-                resolution_updated_at = NOW()
-            WHERE sequence = $1
-              AND command_id = $2
-              AND resolution_status IS NULL
-            "#,
-        )
-        .bind(sequence)
-        .bind(command_id)
-        .bind(error)
-        .execute(&mut *tx)
-        .await
-        .map(|result| {
-            if result.rows_affected() == 1 {
-                Ok(())
-            } else {
-                Err(LedgerError::Validation(
+        let result = async {
+            let updated = sqlx::query(
+                r#"
+                UPDATE command_outbox
+                SET resolution_status = 'pending',
+                    resolution_error = $3,
+                    resolution_updated_at = NOW()
+                WHERE sequence = $1
+                  AND command_id = $2
+                  AND (resolution_status IS NULL OR resolution_status = 'replay_requested')
+                "#,
+            )
+            .bind(sequence)
+            .bind(command_id)
+            .bind(error)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Err(LedgerError::Validation(
                     "sequence is not eligible for a pending resolution".into(),
-                ))
+                ));
             }
-        })
-        .map_err(LedgerError::from)
-        .and_then(|result| result);
+            sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+                .bind(command_id)
+                .execute(&mut *tx)
+                .await?;
+            Ok(())
+        }
+        .await;
         self.finish_write_transaction(tx, result).await
     }
 
@@ -1099,6 +1143,10 @@ impl LedgerRepository {
                             "sequence replay request could not be committed".into(),
                         ));
                     }
+                    sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+                        .bind(command_id)
+                        .execute(&mut *tx)
+                        .await?;
                 }
                 Some("replay_requested") => {}
                 _ => {
@@ -1121,6 +1169,22 @@ impl LedgerRepository {
         Ok(sqlx::query_scalar("SELECT next_sequence FROM consumer_state WHERE singleton = 1")
             .fetch_one(&self.pool)
             .await?)
+    }
+
+    pub async fn sequence_payload_matches(
+        &self,
+        sequence: i64,
+        raw_payload: &[u8],
+    ) -> Result<bool, LedgerError> {
+        let row = sqlx::query("SELECT payload FROM command_outbox WHERE sequence = $1")
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let payload: serde_json::Value = row.get("payload");
+        Ok(serde_json::to_vec(&payload)?.as_slice() == raw_payload)
     }
 
     pub async fn sequence_outcome(

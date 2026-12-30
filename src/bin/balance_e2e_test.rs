@@ -58,8 +58,17 @@ async fn main() -> anyhow::Result<()> {
     let b = format!("user:balance:b:{short_id}");
     let c = format!("user:balance:c:{short_id}");
     let d = format!("user:balance:d:{short_id}");
+    let x = format!("user:balance:x:{short_id}");
+    let y = format!("user:balance:y:{short_id}");
 
-    for (code, allow_negative) in [(&a, false), (&b, true), (&c, false), (&d, true)] {
+    for (code, allow_negative) in [
+        (&a, false),
+        (&b, true),
+        (&c, false),
+        (&d, true),
+        (&x, false),
+        (&y, true),
+    ] {
         repo.create_account(&CreateAccountCmd {
             code: code.clone(),
             currency: "USD".into(),
@@ -73,6 +82,61 @@ async fn main() -> anyhow::Result<()> {
         vec![entry(a.clone(), 1000), entry(b.clone(), -1000)],
     ))
     .await?;
+
+    // Repeated account references are valid. The first x leg temporarily
+    // projects below zero, but the complete atomic journal leaves x at zero.
+    repo.post_transaction(&transaction(
+        format!("balance:duplicate-fund:{short_id}"),
+        vec![entry(x.clone(), 100), entry(y.clone(), -100)],
+    ))
+    .await?;
+    let repeated_single = repo
+        .post_transaction(&transaction(
+            format!("balance:duplicate-single:{short_id}"),
+            vec![
+                entry(x.clone(), -150),
+                entry(y.clone(), 150),
+                entry(x.clone(), 50),
+                entry(y.clone(), -50),
+            ],
+        ))
+        .await?;
+    anyhow::ensure!(account_state(&pool, &x).await?.0 == 0);
+    let single_snapshots: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.balance_after FROM entries e JOIN accounts a ON a.id = e.account_id WHERE e.transaction_id = $1 AND a.code = $2 ORDER BY e.id",
+    )
+    .bind(repeated_single.transaction_id)
+    .bind(&x)
+    .fetch_all(&pool)
+    .await?;
+    anyhow::ensure!(single_snapshots == vec![-50, 0], "unexpected single-posting snapshots: {single_snapshots:?}");
+
+    repo.post_transaction(&transaction(
+        format!("balance:duplicate-batch-fund:{short_id}"),
+        vec![entry(x.clone(), 100), entry(y.clone(), -100)],
+    ))
+    .await?;
+    let repeated_batch = repo
+        .post_transactions_batch(&[transaction(
+            format!("balance:duplicate-batch:{short_id}"),
+            vec![
+                entry(x.clone(), -150),
+                entry(y.clone(), 150),
+                entry(x.clone(), 50),
+                entry(y.clone(), -50),
+            ],
+        )])
+        .await?;
+    let repeated_batch = repeated_batch.into_iter().next().unwrap()?;
+    anyhow::ensure!(account_state(&pool, &x).await?.0 == 0);
+    let batch_snapshots: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.balance_after FROM entries e JOIN accounts a ON a.id = e.account_id WHERE e.transaction_id = $1 AND a.code = $2 ORDER BY e.id",
+    )
+    .bind(repeated_batch.transaction_id)
+    .bind(&x)
+    .fetch_all(&pool)
+    .await?;
+    anyhow::ensure!(batch_snapshots == vec![-50, 0], "unexpected batch-posting snapshots: {batch_snapshots:?}");
 
     let hold = repo
         .hold_funds(&HoldFundsCmd {

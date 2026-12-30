@@ -13,7 +13,7 @@ API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-w
 
 The engine election is backed by the PostgreSQL `writer_leadership` row. Only the current lease holder consumes commands, and every fenced ledger mutation revalidates ownership while holding the leadership row lock through commit.
 
-## Core Schema (6 ledger tables + 4 durability/coordination tables)
+## Core Schema (6 ledger tables + 8 durability/coordination tables)
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)` and payload hash for new records.
@@ -25,6 +25,10 @@ The engine election is backed by the PostgreSQL `writer_leadership` row. Only th
 8. `command_receipts` — atomic command outcomes and permanent-failure receipts.
 9. `command_attempts` — persistent transient retry counts.
 10. `writer_leadership` — singleton writer owner, monotonically increasing fencing token, lease expiry, and heartbeat.
+11. `command_sequence` — transactional singleton allocator for contiguous committed outbox sequences.
+12. `consumer_state` — durable next-sequence watermark protected by writer fencing.
+13. `relay_leadership` — independent relay owner, fencing token, lease expiry, and heartbeat.
+14. `command_publish_attempts` — durable publish attempt counts and last errors without locking outbox rows.
 
 Accounts can be `active`, `frozen`, or `closed`. Frozen accounts reject debits but accept credits. Closed accounts reject all entries and are terminal. An account can close only when its ledger balance and held balance are both zero.
 
@@ -154,7 +158,8 @@ The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1
 - `GET /metrics` — queue and DLQ depths, operational command counters, latency, and failsafe state.
 - `POST /failsafe/resume` — confirmed operator resume after reconciliation and broker health checks; requires `{"confirm":true}`.
 - `GET /reports/trial-balance?currency=USD` — read-only account and currency reconciliation report.
-- `POST /dlq/replay` — replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`.
+- `POST /dlq/replay` — compatibility-mode replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`. Disabled when `SEQUENCING_ENABLED=true`.
+- `POST /sequence/replay` — strict-mode same-sequence operator replay; requires `{"sequence":1,"command_id":"<uuid>","confirm":true}` and is available only when sequencing is enabled.
 - `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
 - `GET /transactions/{id}`
 - `GET /fx-rates?base=USD&quote=IDR`
@@ -202,6 +207,14 @@ Writer leadership uses a database lease rather than a process-local consumer fla
 `WRITER_LEASE_MS` defaults to `30000`; `WRITER_HEARTBEAT_MS` defaults to `10000`. Startup rejects a non-positive lease or heartbeat, or a heartbeat that is not shorter than the lease. `LedgerRepository::new` defaults to fenced mode with a 30-second lease; isolated tests and benchmarks explicitly use `new_unfenced` and must not be used as production writers.
 
 During an upgrade, drain old unfenced consumers before starting fenced instances; old binaries do not participate in leader election. Isolated unfenced tests and benchmarks require a separate database with no active engine.
+
+### Optional strict-order sequencing
+
+`SEQUENCING_ENABLED` defaults to `false`, preserving the existing compatibility consumer and raw-producer behavior. When enabled, migration `0014_command_sequencing.sql` allocates contiguous sequences transactionally, backfills existing rows, initializes the consumer watermark, and creates independent relay leadership and durable publish-attempt state. The relay still uses sequential publisher confirmations and adds `x-ledger-sequence` to each message; confirmation pipelining is not enabled.
+
+The sequenced consumer uses a bounded in-memory reorder buffer and executes sequentially. It commits each ledger outcome, receipt or resolution, and `consumer_state.next_sequence` update atomically. Pending resolutions block automatic publication and execution until the explicit same-sequence replay protocol completes. Retry exhaustion leaves the watermark blocked for operator action. Terminal skip and existing DLQ/skipped-outbox replay are not enabled.
+
+Use `POST /sequence/replay` with the current sequence, matching command ID, and `{"confirm":true}` to request a controlled replay. Repeating the request while it is `replay_requested` is idempotent; after the watermark advances, the same sequence is rejected. Rollout requires draining old producers/consumers, reconciling existing outbox rows and receipts, and deploying sequenced producers and consumers together.
 
 ### Operational metrics
 

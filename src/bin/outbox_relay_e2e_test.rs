@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use lapin::{
     options::{BasicAckOptions, BasicGetOptions, ExchangeDeleteOptions, QueueDeleteOptions},
+    types::AMQPValue,
     Connection, ConnectionProperties,
 };
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -162,6 +163,7 @@ async fn main() -> anyhow::Result<()> {
 
     let connection = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
     let channel = connection.create_channel().await?;
+    ledger_core::queue::setup_topology(&channel, &config).await?;
     let mut blocker = pool.begin().await?;
     sqlx::query(
         "SELECT command_id FROM command_outbox WHERE command_id = ANY($1) ORDER BY command_id FOR UPDATE",
@@ -230,6 +232,14 @@ async fn main() -> anyhow::Result<()> {
         .basic_get(&config.queue_name, BasicGetOptions::default())
         .await?
     {
+        let has_sequence = delivery
+            .properties
+            .headers()
+            .as_ref()
+            .and_then(|headers| headers.inner().get("x-ledger-sequence"))
+            .map(|value| matches!(value, AMQPValue::LongString(_)))
+            .unwrap_or(false);
+        anyhow::ensure!(has_sequence, "relayed command is missing its sequence header");
         let parsed = commands::parse_command(&delivery.data)?;
         let execution = repo.execute_command(&parsed).await?;
         if execution.replayed {

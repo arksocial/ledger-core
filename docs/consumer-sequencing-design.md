@@ -1,8 +1,17 @@
 # Consumer sequencing design
 
-Status: **design only; implementation is not approved**. Replay, terminal-skip, and migration policies remain explicit approval gates.
+Status: **strict-order implementation is present behind `SEQUENCING_ENABLED` (default `false`)**. Terminal skip and other replay paths remain disabled; rollout still requires the controlled drain and reconciliation procedure below.
 
 The proposed poison-message and legacy-drain policies are documented in [Sequencing policies addendum](sequencing-policies.md).
+
+## Implementation status
+
+- Migration `0014_command_sequencing.sql` adds the transactional allocator, consumer watermark, independent relay lease, durable publish-attempt table, and outbox resolution state.
+- `SEQUENCING_ENABLED=false` preserves compatibility mode. Enabling it requires the controlled drain and migration procedure below.
+- The relay retains sequential publisher confirmations and adds `x-ledger-sequence`; confirmation pipelining is not enabled.
+- The sequenced consumer currently uses sequential execution with a bounded reorder buffer. The existing compatibility batch path is unchanged.
+- `POST /sequence/replay` implements the strict-mode same-sequence administrative replay protocol. `/dlq/replay` is rejected in sequenced mode.
+- Terminal skip and other replay paths are not implemented or approved.
 
 ## Why this is required
 
@@ -142,7 +151,7 @@ Add integration and failure-injection coverage for:
 
 ## Non-goals
 
-- No implementation in this document.
+- No terminal-skip or relay confirmation-pipelining implementation in this document.
 - No exactly-once delivery claim.
 - No multiple active ledger writers.
 - No removal of idempotency, receipts, mandatory routing, confirmations, or writer fencing.

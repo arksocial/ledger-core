@@ -1,6 +1,6 @@
 # Sequencing policies addendum
 
-Status: **proposed design only; not approved for implementation**. The strict-order default is recommended, but replay and terminal-skip policies require explicit approval.
+Status: **strict-order policy and same-sequence replay protocol approved for opt-in implementation**. Terminal skip and other replay paths remain disabled; rollout still requires the controlled drain and reconciliation procedure below.
 
 This addendum defines the policy decisions required by [Consumer sequencing design](consumer-sequencing-design.md).
 
@@ -41,7 +41,7 @@ There is no automatic skip-and-replay behavior. If strict ordering is required, 
 This is a separate administrative protocol. It does not enable the existing DLQ replay path or normal `enqueue_command` replay.
 
 1. **Preconditions:** the consumer watermark equals sequence `N`; the durable resolution for `N` is pending; the original command ID and payload hash match; no succeeded or permanent receipt/terminal outcome exists for `N`; and the required writer and relay fencing are valid. Later sequences remain blocked.
-2. **Atomic request:** transition the resolution to `replay_requested` and make the retained outbox row eligible for controlled republishing at sequence `N`. The operation must not allocate a new sequence or change the payload.
+2. **Atomic request:** transition the resolution to `replay_requested` and make the retained outbox row eligible for controlled republishing at sequence `N`. The operation must not allocate a new sequence or change the payload. Repeating the request while it is already `replay_requested` returns the same retained record without another transition.
 3. **Controlled publication:** publish with mandatory routing and publisher confirmation using `x-ledger-sequence: N`. A crash after publication but before the state update may cause duplicate delivery; receipt and idempotency handling must prevent duplicate ledger effects.
 4. **Consumer completion:** for an operator replay, accept `S == N` only while the resolution is `replay_requested` and the command identity matches. Execute through the normal command path, then commit the ledger outcome, receipt/sequence resolution, and watermark advance atomically. After the watermark advances beyond `N`, same-sequence replay is rejected.
 5. **Failure handling:** if the request or publication fails, leave the watermark at `N` and the resolution pending or `replay_requested` for bounded retry or operator intervention. Do not automatically replay beyond the approved limits.

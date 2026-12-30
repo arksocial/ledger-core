@@ -59,6 +59,13 @@ struct ReplayRequest {
 }
 
 #[derive(serde::Deserialize)]
+struct SequenceReplayRequest {
+    sequence: i64,
+    command_id: Uuid,
+    confirm: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct ResumeRequest {
     confirm: bool,
 }
@@ -74,6 +81,7 @@ pub struct AdminContext {
     pub exchange: String,
     pub queue: String,
     pub dlq: String,
+    pub sequencing_enabled: bool,
 }
 
 async fn handle_connection(
@@ -361,7 +369,88 @@ async fn route(
                 )),
             }
         }
+        ("POST", "/sequence/replay") => {
+            if !admin_context.sequencing_enabled {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "sequencing is disabled" }),
+                ));
+            }
+            let request: SequenceReplayRequest = match serde_json::from_slice(body) {
+                Ok(request) => request,
+                Err(_) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "invalid sequence replay request" }),
+                    ))
+                }
+            };
+            if !request.confirm {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "replay confirmation is required" }),
+                ));
+            }
+            if request.sequence <= 0 {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "sequence must be positive" }),
+                ));
+            }
+            let Some(connection) = admin_context.connection.clone() else {
+                return Ok((503, serde_json::json!({ "error": "broker unavailable" })));
+            };
+            let record = match repo
+                .request_sequence_replay(request.sequence, request.command_id)
+                .await
+            {
+                Ok(record) => record,
+                Err(err) if err.is_permanent() => {
+                    return Ok((409, serde_json::json!({ "error": err.to_string() })));
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let replay = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let _guard = admin_context.replay_lock.lock().await;
+                let channel = connection.create_channel().await?;
+                channel
+                    .confirm_select(ConfirmSelectOptions::default())
+                    .await?;
+                admin::replay_sequence(
+                    &channel,
+                    &admin_context.exchange,
+                    &admin_context.queue,
+                    &record.payload,
+                    record.sequence,
+                )
+                .await
+            })
+            .await;
+            match replay {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Ok((
+                        408,
+                        serde_json::json!({ "error": "sequence replay timeout" }),
+                    ))
+                }
+            }
+            Ok((
+                200,
+                serde_json::json!({
+                    "status": "replay_requested",
+                    "sequence": record.sequence,
+                    "command_id": record.command_id,
+                }),
+            ))
+        }
         ("POST", "/dlq/replay") => {
+            if admin_context.sequencing_enabled {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "DLQ replay is disabled in sequenced mode" }),
+                ));
+            }
             let request: ReplayRequest = match serde_json::from_slice(body) {
                 Ok(request) => request,
                 Err(_) => {

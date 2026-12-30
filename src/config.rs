@@ -23,6 +23,14 @@ pub struct Config {
     pub writer_heartbeat_ms: u64,
     pub reconciliation_enabled: bool,
     pub reconciliation_interval_ms: u64,
+    pub sequencing_enabled: bool,
+    pub sequence_buffer_max_count: usize,
+    pub sequence_buffer_max_bytes: usize,
+    pub relay_lease_ms: u64,
+    pub relay_heartbeat_ms: u64,
+    pub relay_max_publish_attempts: u32,
+    pub relay_retry_backoff_ms: u64,
+    pub relay_confirm_timeout_ms: u64,
 }
 
 impl Config {
@@ -58,6 +66,14 @@ impl Config {
             writer_heartbeat_ms: env_u64("WRITER_HEARTBEAT_MS", 10_000),
             reconciliation_enabled: env_bool("RECONCILIATION_ENABLED", true),
             reconciliation_interval_ms: env_u64("RECONCILIATION_INTERVAL_MS", 30_000),
+            sequencing_enabled: env_bool("SEQUENCING_ENABLED", false),
+            sequence_buffer_max_count: env_usize("SEQUENCE_BUFFER_MAX_COUNT", 100),
+            sequence_buffer_max_bytes: env_usize("SEQUENCE_BUFFER_MAX_BYTES", 16 * 1024 * 1024),
+            relay_lease_ms: env_u64("RELAY_LEASE_MS", 30_000),
+            relay_heartbeat_ms: env_u64("RELAY_HEARTBEAT_MS", 10_000),
+            relay_max_publish_attempts: env_u32("RELAY_MAX_PUBLISH_ATTEMPTS", 5),
+            relay_retry_backoff_ms: env_u64("RELAY_RETRY_BACKOFF_MS", 100),
+            relay_confirm_timeout_ms: env_u64("RELAY_CONFIRM_TIMEOUT_MS", 5_000),
         }
     }
 }

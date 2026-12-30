@@ -26,10 +26,24 @@ struct WriterIdentity {
     lease: Duration,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RelayFence {
+    pub owner_id: Uuid,
+    pub fence_token: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct OutboxRecord {
     pub command_id: Uuid,
     pub payload: serde_json::Value,
+    pub sequence: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SequenceOutcome {
+    pub command_id: Uuid,
+    pub payload_hash: Uuid,
+    pub status: Option<String>,
 }
 
 #[derive(Clone)]
@@ -300,53 +314,348 @@ impl LedgerRepository {
         Ok(())
     }
 
+    pub async fn acquire_relay_leadership(
+        &self,
+        owner_id: Uuid,
+        lease: Duration,
+    ) -> Result<RelayFence, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = async {
+            let row = sqlx::query(
+                r#"
+                SELECT owner_id, fence_token, (expires_at > clock_timestamp()) AS unexpired
+                FROM relay_leadership
+                WHERE singleton = 1
+                FOR UPDATE
+                "#,
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let current_owner: Option<Uuid> = row.get("owner_id");
+            let current_token: i64 = row.get("fence_token");
+            let unexpired: bool = row.get("unexpired");
+            if unexpired && current_owner != Some(owner_id) {
+                return Err(LedgerError::RelayNotLeader);
+            }
+            let next_token = if current_owner == Some(owner_id) && unexpired {
+                current_token
+            } else {
+                current_token
+                    .checked_add(1)
+                    .ok_or(LedgerError::Overflow)?
+            };
+            let updated = sqlx::query(
+                r#"
+                UPDATE relay_leadership
+                SET owner_id = $1,
+                    fence_token = $2,
+                    expires_at = clock_timestamp() + make_interval(secs => $3),
+                    heartbeat_at = clock_timestamp()
+                WHERE singleton = 1
+                "#,
+            )
+            .bind(owner_id)
+            .bind(next_token)
+            .bind(lease.as_secs_f64())
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Err(LedgerError::RelayFenced);
+            }
+            Ok(RelayFence {
+                owner_id,
+                fence_token: next_token,
+            })
+        }
+        .await;
+        finish_transaction(tx, result).await
+    }
+
+    pub async fn heartbeat_relay_leadership(
+        &self,
+        fence: RelayFence,
+        lease: Duration,
+    ) -> Result<(), LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = async {
+            let row = sqlx::query(
+                r#"
+                SELECT owner_id, fence_token, (expires_at > clock_timestamp()) AS unexpired
+                FROM relay_leadership
+                WHERE singleton = 1
+                FOR UPDATE
+                "#,
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let owner: Option<Uuid> = row.get("owner_id");
+            let token: i64 = row.get("fence_token");
+            let unexpired: bool = row.get("unexpired");
+            if owner != Some(fence.owner_id) || token != fence.fence_token || !unexpired {
+                return Err(LedgerError::RelayFenced);
+            }
+            sqlx::query(
+                r#"
+                UPDATE relay_leadership
+                SET expires_at = clock_timestamp() + make_interval(secs => $1),
+                    heartbeat_at = clock_timestamp()
+                WHERE singleton = 1 AND owner_id = $2 AND fence_token = $3
+                "#,
+            )
+            .bind(lease.as_secs_f64())
+            .bind(fence.owner_id)
+            .bind(fence.fence_token)
+            .execute(&mut *tx)
+            .await?;
+            Ok(())
+        }
+        .await;
+        finish_transaction(tx, result).await
+    }
+
+    async fn ensure_relay_fence_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        fence: RelayFence,
+    ) -> Result<(), LedgerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT owner_id, fence_token, (expires_at > clock_timestamp()) AS unexpired
+            FROM relay_leadership
+            WHERE singleton = 1
+            FOR UPDATE
+            "#,
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        let owner: Option<Uuid> = row.get("owner_id");
+        let token: i64 = row.get("fence_token");
+        let unexpired: bool = row.get("unexpired");
+        if owner != Some(fence.owner_id) || token != fence.fence_token || !unexpired {
+            return Err(LedgerError::RelayFenced);
+        }
+        Ok(())
+    }
+
+    async fn begin_relay_tx(
+        &self,
+        fence: Option<RelayFence>,
+    ) -> Result<Transaction<'_, Postgres>, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(fence) = fence {
+            if let Err(err) = self.ensure_relay_fence_tx(&mut tx, fence).await {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
+        Ok(tx)
+    }
+
+    pub async fn record_publish_attempt(
+        &self,
+        command_id: Uuid,
+        fence: Option<RelayFence>,
+    ) -> Result<u32, LedgerError> {
+        let mut tx = self.begin_relay_tx(fence).await?;
+        let result = sqlx::query(
+            r#"
+            INSERT INTO command_publish_attempts (command_id, attempt_count, last_error, updated_at)
+            VALUES ($1, 1, NULL, NOW())
+            ON CONFLICT (command_id) DO UPDATE SET
+                attempt_count = command_publish_attempts.attempt_count + 1,
+                last_error = NULL,
+                updated_at = NOW()
+            RETURNING attempt_count
+            "#,
+        )
+        .bind(command_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map(|row| {
+            row.map(|row| {
+                let count: i32 = row.get("attempt_count");
+                count.max(0) as u32
+            })
+        })
+        .map_err(LedgerError::from)
+        .and_then(|row| {
+            row.ok_or_else(|| {
+                LedgerError::Validation("outbox row is not eligible for publish".into())
+            })
+        });
+        finish_transaction(tx, result).await
+    }
+
+    pub async fn record_publish_error(
+        &self,
+        command_id: Uuid,
+        error: &str,
+        fence: Option<RelayFence>,
+    ) -> Result<(), LedgerError> {
+        let mut tx = self.begin_relay_tx(fence).await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE command_publish_attempts
+            SET last_error = $2, updated_at = NOW()
+            WHERE command_id = $1
+            "#,
+        )
+        .bind(command_id)
+        .bind(error)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+        .map_err(LedgerError::from);
+        finish_transaction(tx, result).await
+    }
+
+    pub async fn mark_publish_resolution_pending(
+        &self,
+        command_id: Uuid,
+        error: &str,
+        fence: Option<RelayFence>,
+    ) -> Result<(), LedgerError> {
+        let mut tx = self.begin_relay_tx(fence).await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE command_outbox
+            SET resolution_status = 'pending',
+                resolution_error = $2,
+                resolution_updated_at = NOW()
+            WHERE command_id = $1 AND resolution_status IS NULL
+            "#,
+        )
+        .bind(command_id)
+        .bind(error)
+        .execute(&mut *tx)
+        .await
+        .map(|result| {
+            if result.rows_affected() == 1 {
+                Ok(())
+            } else {
+                Err(LedgerError::Validation(
+                    "outbox row is not eligible for resolution".into(),
+                ))
+            }
+        })
+        .map_err(LedgerError::from)
+        .and_then(|result| result);
+        finish_transaction(tx, result).await
+    }
+
+    pub async fn mark_outbox_sent_batch_fenced(
+        &self,
+        command_ids: &[Uuid],
+        fence: Option<RelayFence>,
+    ) -> Result<(), LedgerError> {
+        if command_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_relay_tx(fence).await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE command_outbox
+            SET status = 'sent', sent_at = NOW()
+            WHERE command_id = ANY($1) AND resolution_status IS NULL
+            "#,
+        )
+        .bind(command_ids)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+        .map_err(LedgerError::from);
+        finish_transaction(tx, result).await
+    }
+
     pub async fn enqueue_command(&self, envelope: &CommandEnvelope) -> Result<bool, LedgerError> {
         let payload_hash = command_hash(&envelope.command)?;
         let payload = serde_json::to_value(envelope)?;
         let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT payload_hash FROM command_outbox WHERE command_id = $1 FOR UPDATE",
+        )
+        .bind(envelope.command_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing {
+            let existing_hash: Uuid = row.get("payload_hash");
+            if existing_hash != payload_hash {
+                let _ = tx.rollback().await;
+                return Err(LedgerError::Validation(
+                    "command ID is already associated with a different payload".into(),
+                ));
+            }
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let allocator = sqlx::query("SELECT last_value FROM command_sequence WHERE singleton = 1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let last_value: i64 = allocator.get("last_value");
+        let next_sequence = last_value
+            .checked_add(1)
+            .ok_or(LedgerError::Overflow)?;
         let inserted = sqlx::query(
             r#"
-            INSERT INTO command_outbox (command_id, command_type, payload, payload_hash)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO command_outbox (command_id, command_type, payload, payload_hash, sequence)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (command_id) DO NOTHING
-            RETURNING command_id
+            RETURNING sequence
             "#,
         )
         .bind(envelope.command_id)
         .bind(command_type(&envelope.command))
         .bind(&payload)
         .bind(payload_hash)
+        .bind(next_sequence)
         .fetch_optional(&mut *tx)
         .await?;
 
-        if inserted.is_some() {
+        if inserted.is_none() {
+            let _ = tx.rollback().await;
+            let mut tx = self.pool.begin().await?;
+            let existing = sqlx::query(
+                "SELECT payload_hash FROM command_outbox WHERE command_id = $1 FOR UPDATE",
+            )
+            .bind(envelope.command_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let existing_hash: Uuid = existing.get("payload_hash");
+            if existing_hash != payload_hash {
+                let _ = tx.rollback().await;
+                return Err(LedgerError::Validation(
+                    "command ID is already associated with a different payload".into(),
+                ));
+            }
             tx.commit().await?;
-            return Ok(true);
+            return Ok(false);
         }
 
-        let existing =
-            sqlx::query("SELECT payload_hash FROM command_outbox WHERE command_id = $1 FOR UPDATE")
-                .bind(envelope.command_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let existing_hash: Uuid = existing.get("payload_hash");
-        if existing_hash != payload_hash {
+        let updated = sqlx::query(
+            "UPDATE command_sequence SET last_value = $1 WHERE singleton = 1 AND last_value = $2",
+        )
+        .bind(next_sequence)
+        .bind(last_value)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
             let _ = tx.rollback().await;
-            return Err(LedgerError::Validation(
-                "command ID is already associated with a different payload".into(),
+            return Err(LedgerError::Transient(
+                "command sequence allocator changed concurrently".into(),
             ));
         }
         tx.commit().await?;
-        Ok(false)
+        Ok(true)
     }
 
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, LedgerError> {
         let rows = sqlx::query(
             r#"
-            SELECT command_id, payload
+            SELECT command_id, payload, sequence
             FROM command_outbox
-            WHERE status = 'pending'
-            ORDER BY created_at, command_id
+            WHERE status = 'pending' AND resolution_status IS NULL
+            ORDER BY sequence, command_id
             LIMIT $1
             "#,
         )
@@ -358,6 +667,7 @@ impl LedgerRepository {
             .map(|row| OutboxRecord {
                 command_id: row.get("command_id"),
                 payload: row.get("payload"),
+                sequence: row.get("sequence"),
             })
             .collect())
     }
@@ -438,12 +748,407 @@ impl LedgerRepository {
         self.finish_write_transaction(tx, result).await
     }
 
+    async fn prepare_sequence_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        parsed: &ParsedCommand,
+    ) -> Result<(), LedgerError> {
+        let sequence = parsed.sequence.ok_or_else(|| {
+            LedgerError::Validation("sequenced execution requires a sequence".into())
+        })?;
+        let state = sqlx::query("SELECT next_sequence FROM consumer_state WHERE singleton = 1 FOR UPDATE")
+            .fetch_one(&mut **tx)
+            .await?;
+        let next_sequence: i64 = state.get("next_sequence");
+        if next_sequence != sequence {
+            return Err(LedgerError::Transient(
+                "sequence is not the current consumer watermark".into(),
+            ));
+        }
+        let row = sqlx::query(
+            r#"
+            SELECT command_id, payload_hash, resolution_status
+            FROM command_outbox
+            WHERE sequence = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(sequence)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(LedgerError::Transient("sequence is missing".into()));
+        };
+        let command_id: Uuid = row.get("command_id");
+        let payload_hash: Uuid = row.get("payload_hash");
+        if command_id != parsed.envelope.command_id || payload_hash != parsed.payload_hash {
+            return Err(LedgerError::Validation(
+                "sequence command identity does not match the outbox row".into(),
+            ));
+        }
+        let resolution: Option<String> = row.get("resolution_status");
+        match resolution.as_deref() {
+            None => Ok(()),
+            Some("replay_requested") if parsed.replay => Ok(()),
+            Some("replay_requested") => Err(LedgerError::Validation(
+                "sequence replay requires an explicit replay marker".into(),
+            )),
+            Some("pending") => Err(LedgerError::Transient(
+                "sequence resolution is pending operator action".into(),
+            )),
+            Some(_) => Err(LedgerError::Transient(
+                "sequence is already resolved".into(),
+            )),
+        }
+    }
+
+    async fn finalize_sequence_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        sequence: i64,
+        command_id: Uuid,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<(), LedgerError> {
+        let updated = sqlx::query(
+            r#"
+            UPDATE command_outbox
+            SET status = 'sent',
+                sent_at = COALESCE(sent_at, NOW()),
+                resolution_status = $3,
+                resolution_error = $4,
+                resolution_updated_at = NOW()
+            WHERE sequence = $1
+              AND command_id = $2
+              AND (resolution_status IS NULL OR resolution_status = 'replay_requested')
+            "#,
+        )
+        .bind(sequence)
+        .bind(command_id)
+        .bind(status)
+        .bind(error)
+        .execute(&mut **tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(LedgerError::Validation(
+                "sequence outcome could not be committed".into(),
+            ));
+        }
+        let advanced = sqlx::query(
+            "UPDATE consumer_state SET next_sequence = $1 + 1 WHERE singleton = 1 AND next_sequence = $1",
+        )
+        .bind(sequence)
+        .execute(&mut **tx)
+        .await?;
+        if advanced.rows_affected() != 1 {
+            return Err(LedgerError::Transient(
+                "consumer watermark changed concurrently".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn advance_resolved_sequences(&self) -> Result<usize, LedgerError> {
+        let mut advanced = 0;
+        loop {
+            let mut tx = self.begin_write_tx().await?;
+            let result = async {
+                let state = sqlx::query(
+                    "SELECT next_sequence FROM consumer_state WHERE singleton = 1 FOR UPDATE",
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                let next_sequence: i64 = state.get("next_sequence");
+                let row = sqlx::query(
+                    "SELECT command_id, resolution_status, resolution_error FROM command_outbox WHERE sequence = $1 FOR UPDATE",
+                )
+                .bind(next_sequence)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(row) = row else {
+                    return Ok(false);
+                };
+                let command_id: Uuid = row.get("command_id");
+                let resolution: Option<String> = row.get("resolution_status");
+                let receipt = sqlx::query(
+                    "SELECT status, error FROM command_receipts WHERE command_id = $1 FOR UPDATE",
+                )
+                .bind(command_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let terminal: Option<(String, Option<String>)> = match receipt {
+                    Some(receipt) => {
+                        let status: String = receipt.get("status");
+                        match status.as_str() {
+                            "succeeded" => Some(("succeeded".into(), None)),
+                            "failed_permanent" => {
+                                Some(("failed_permanent".into(), receipt.get("error")))
+                            }
+                            _ => return Ok(false),
+                        }
+                    }
+                    None => match resolution.as_deref() {
+                        Some("succeeded") => Some(("succeeded".into(), None)),
+                        Some("failed_permanent") => {
+                            Some(("failed_permanent".into(), row.get("resolution_error")))
+                        }
+                        _ => None,
+                    },
+                };
+                let Some((terminal, terminal_error)) = terminal else {
+                    return Ok(false);
+                };
+                if resolution.as_deref() != Some(terminal.as_str()) {
+                    sqlx::query(
+                        r#"
+                        UPDATE command_outbox
+                        SET status = 'sent',
+                            sent_at = COALESCE(sent_at, NOW()),
+                            resolution_status = $2,
+                            resolution_error = $3,
+                            resolution_updated_at = NOW()
+                        WHERE sequence = $1 AND command_id = $4
+                        "#,
+                    )
+                    .bind(next_sequence)
+                    .bind(&terminal)
+                    .bind(terminal_error)
+                    .bind(command_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                let updated = sqlx::query(
+                    "UPDATE consumer_state SET next_sequence = $1 + 1 WHERE singleton = 1 AND next_sequence = $1",
+                )
+                .bind(next_sequence)
+                .execute(&mut *tx)
+                .await?;
+                if updated.rows_affected() != 1 {
+                    return Err(LedgerError::Transient(
+                        "consumer watermark changed concurrently".into(),
+                    ));
+                }
+                Ok(true)
+            }
+            .await;
+            match result {
+                Ok(true) => {
+                    tx.commit().await?;
+                    advanced += 1;
+                }
+                Ok(false) => {
+                    let _ = tx.rollback().await;
+                    break;
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(advanced)
+    }
+
+    pub async fn fail_sequence(&self, sequence: i64, error: &str) -> Result<(), LedgerError> {
+        let mut tx = self.begin_write_tx().await?;
+        let result = async {
+            let state = sqlx::query(
+                "SELECT next_sequence FROM consumer_state WHERE singleton = 1 FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let next_sequence: i64 = state.get("next_sequence");
+            if next_sequence != sequence {
+                return Err(LedgerError::Transient(
+                    "sequence is not the current consumer watermark".into(),
+                ));
+            }
+            let row = sqlx::query(
+                "SELECT command_id FROM command_outbox WHERE sequence = $1 FOR UPDATE",
+            )
+            .bind(sequence)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Err(LedgerError::Transient("sequence is missing".into()));
+            };
+            let command_id: Uuid = row.get("command_id");
+            self.finalize_sequence_tx(
+                &mut tx,
+                sequence,
+                command_id,
+                "failed_permanent",
+                Some(error),
+            )
+            .await
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.commit_write_transaction(tx).await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn mark_sequence_pending(
+        &self,
+        sequence: i64,
+        command_id: Uuid,
+        error: &str,
+    ) -> Result<(), LedgerError> {
+        let mut tx = self.begin_write_tx().await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE command_outbox
+            SET resolution_status = 'pending',
+                resolution_error = $3,
+                resolution_updated_at = NOW()
+            WHERE sequence = $1
+              AND command_id = $2
+              AND resolution_status IS NULL
+            "#,
+        )
+        .bind(sequence)
+        .bind(command_id)
+        .bind(error)
+        .execute(&mut *tx)
+        .await
+        .map(|result| {
+            if result.rows_affected() == 1 {
+                Ok(())
+            } else {
+                Err(LedgerError::Validation(
+                    "sequence is not eligible for a pending resolution".into(),
+                ))
+            }
+        })
+        .map_err(LedgerError::from)
+        .and_then(|result| result);
+        self.finish_write_transaction(tx, result).await
+    }
+
+    pub async fn request_sequence_replay(
+        &self,
+        sequence: i64,
+        command_id: Uuid,
+    ) -> Result<OutboxRecord, LedgerError> {
+        let mut tx = self.begin_write_tx().await?;
+        let result = async {
+            let state = sqlx::query(
+                "SELECT next_sequence FROM consumer_state WHERE singleton = 1 FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let next_sequence: i64 = state.get("next_sequence");
+            if next_sequence != sequence {
+                return Err(LedgerError::Validation(
+                    "same-sequence replay is only allowed at the current watermark".into(),
+                ));
+            }
+            let row = sqlx::query(
+                r#"
+                SELECT command_id, payload, payload_hash, resolution_status
+                FROM command_outbox
+                WHERE sequence = $1
+                FOR UPDATE
+                "#,
+            )
+            .bind(sequence)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Err(LedgerError::Validation("sequence is missing".into()));
+            };
+            let existing_id: Uuid = row.get("command_id");
+            if existing_id != command_id {
+                return Err(LedgerError::Validation(
+                    "sequence command ID does not match".into(),
+                ));
+            }
+            let resolution: Option<String> = row.get("resolution_status");
+            let receipt = sqlx::query("SELECT status FROM command_receipts WHERE command_id = $1 FOR UPDATE")
+                .bind(command_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if receipt.is_some() {
+                return Err(LedgerError::Validation(
+                    "sequence already has a command receipt".into(),
+                ));
+            }
+            match resolution.as_deref() {
+                Some("pending") => {
+                    let updated = sqlx::query(
+                        r#"
+                        UPDATE command_outbox
+                        SET resolution_status = 'replay_requested',
+                            resolution_updated_at = NOW()
+                        WHERE sequence = $1 AND command_id = $2 AND resolution_status = 'pending'
+                        "#,
+                    )
+                    .bind(sequence)
+                    .bind(command_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    if updated.rows_affected() != 1 {
+                        return Err(LedgerError::Validation(
+                            "sequence replay request could not be committed".into(),
+                        ));
+                    }
+                }
+                Some("replay_requested") => {}
+                _ => {
+                    return Err(LedgerError::Validation(
+                        "sequence does not have a pending resolution".into(),
+                    ))
+                }
+            }
+            Ok(OutboxRecord {
+                command_id: row.get("command_id"),
+                payload: row.get("payload"),
+                sequence,
+            })
+        }
+        .await;
+        self.finish_write_transaction(tx, result).await
+    }
+
+    pub async fn consumer_next_sequence(&self) -> Result<i64, LedgerError> {
+        Ok(sqlx::query_scalar("SELECT next_sequence FROM consumer_state WHERE singleton = 1")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub async fn sequence_outcome(
+        &self,
+        sequence: i64,
+    ) -> Result<Option<SequenceOutcome>, LedgerError> {
+        let row = sqlx::query(
+            "SELECT command_id, payload_hash, resolution_status FROM command_outbox WHERE sequence = $1",
+        )
+        .bind(sequence)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| SequenceOutcome {
+            command_id: row.get("command_id"),
+            payload_hash: row.get("payload_hash"),
+            status: row.get("resolution_status"),
+        }))
+    }
+
     pub async fn execute_command(
         &self,
         parsed: &ParsedCommand,
     ) -> Result<CommandExecution, LedgerError> {
         let envelope = &parsed.envelope;
         let mut tx = self.begin_write_tx().await?;
+        if parsed.sequence.is_some() {
+            self.prepare_sequence_tx(&mut tx, parsed).await?;
+        }
         let existing = sqlx::query(
             r#"
             SELECT status, payload_hash, result, error
@@ -469,6 +1174,16 @@ impl LedgerRepository {
                 "succeeded" => {
                     let result: serde_json::Value = row.get("result");
                     let outcome: CommandOutcome = serde_json::from_value(result)?;
+                    if let Some(sequence) = parsed.sequence {
+                        self.finalize_sequence_tx(
+                            &mut tx,
+                            sequence,
+                            envelope.command_id,
+                            "succeeded",
+                            None,
+                        )
+                        .await?;
+                    }
                     return self
                         .finish_write_transaction(
                             tx,
@@ -479,12 +1194,25 @@ impl LedgerRepository {
                         )
                         .await;
                 }
-                "failed_permanent" if !parsed.replay => {
+                "failed_permanent" if !parsed.replay && parsed.sequence.is_none() => {
                     let error: String = row.get("error");
                     let _ = tx.rollback().await;
                     return Err(LedgerError::Validation(error));
                 }
                 "failed_permanent" => {
+                    let error: String = row.get("error");
+                    if let Some(sequence) = parsed.sequence {
+                        self.finalize_sequence_tx(
+                            &mut tx,
+                            sequence,
+                            envelope.command_id,
+                            "failed_permanent",
+                            Some(&error),
+                        )
+                        .await?;
+                        self.commit_write_transaction(tx).await?;
+                        return Err(LedgerError::Validation(error));
+                    }
                     sqlx::query("DELETE FROM command_receipts WHERE command_id = $1")
                         .bind(envelope.command_id)
                         .execute(&mut *tx)
@@ -538,6 +1266,16 @@ impl LedgerRepository {
                 sqlx::query("RELEASE SAVEPOINT ledger_command")
                     .execute(&mut *tx)
                     .await?;
+                if let Some(sequence) = parsed.sequence {
+                    self.finalize_sequence_tx(
+                        &mut tx,
+                        sequence,
+                        envelope.command_id,
+                        "succeeded",
+                        None,
+                    )
+                    .await?;
+                }
                 self.finish_write_transaction(tx, Ok(CommandExecution { outcome, replayed })).await
             }
             Err(err) => {
@@ -563,6 +1301,16 @@ impl LedgerRepository {
                     sqlx::query("RELEASE SAVEPOINT ledger_command")
                         .execute(&mut *tx)
                         .await?;
+                    if let Some(sequence) = parsed.sequence {
+                        self.finalize_sequence_tx(
+                            &mut tx,
+                            sequence,
+                            envelope.command_id,
+                            "failed_permanent",
+                            Some(&err.to_string()),
+                        )
+                        .await?;
+                    }
                     self.commit_write_transaction(tx).await?;
                     Err(err)
                 } else {

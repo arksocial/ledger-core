@@ -30,6 +30,22 @@ async fn main() -> anyhow::Result<()> {
             && config.writer_heartbeat_ms < config.writer_lease_ms,
         "writer heartbeat must be positive and shorter than writer lease"
     );
+    anyhow::ensure!(
+        config.relay_lease_ms > 0
+            && config.relay_heartbeat_ms > 0
+            && config.relay_heartbeat_ms < config.relay_lease_ms,
+        "relay heartbeat must be positive and shorter than relay lease"
+    );
+    anyhow::ensure!(
+        config.relay_max_publish_attempts > 0 && config.relay_confirm_timeout_ms > 0,
+        "relay publish attempts and confirmation timeout must be positive"
+    );
+    if config.sequencing_enabled {
+        anyhow::ensure!(
+            config.sequence_buffer_max_count > 0 && config.sequence_buffer_max_bytes > 0,
+            "sequenced reorder-buffer limits must be positive"
+        );
+    }
     info!(
         queue = %config.queue_name,
         dlq = %config.dlq_name,
@@ -110,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
             exchange: config.exchange_name.clone(),
             queue: config.queue_name.clone(),
             dlq: config.dlq_name.clone(),
+            sequencing_enabled: config.sequencing_enabled,
         };
         let api_repo = repo.clone();
         let addr = config.api_addr.clone();

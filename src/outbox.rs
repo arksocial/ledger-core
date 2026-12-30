@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use lapin::{
     options::{BasicPublishOptions, ConfirmSelectOptions},
+    types::{AMQPValue, FieldTable},
     BasicProperties, Channel, Connection, ConnectionProperties,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db::{LedgerRepository, OutboxRecord};
+use crate::db::{LedgerRepository, OutboxRecord, RelayFence};
 use crate::queue::setup_topology;
 use crate::resilience::{CircuitBreaker, WriterControl};
 
@@ -157,12 +158,13 @@ async fn flush_confirmed(
     repo: &LedgerRepository,
     confirmed: &mut Vec<Uuid>,
     phase_metrics: &mut RelayPhaseMetrics,
+    fence: Option<RelayFence>,
 ) -> anyhow::Result<()> {
     if confirmed.is_empty() {
         return Ok(());
     }
     let started = phase_metrics.start();
-    let result = repo.mark_outbox_sent_batch(confirmed).await;
+    let result = repo.mark_outbox_sent_batch_fenced(confirmed, fence).await;
     phase_metrics.mark_sent.record(started);
     result?;
     phase_metrics.records = phase_metrics
@@ -180,6 +182,11 @@ async fn publish_record(
     phase_metrics: &mut RelayPhaseMetrics,
 ) -> anyhow::Result<()> {
     let payload = serde_json::to_vec(&record.payload)?;
+    let mut headers = FieldTable::default();
+    headers.insert(
+        "x-ledger-sequence".into(),
+        AMQPValue::LongString(record.sequence.to_string().into()),
+    );
     let publish_started = phase_metrics.start();
     let publish_result = channel
         .basic_publish(
@@ -190,21 +197,55 @@ async fn publish_record(
                 ..Default::default()
             },
             &payload,
-            BasicProperties::default().with_delivery_mode(2),
+            BasicProperties::default()
+                .with_delivery_mode(2)
+                .with_headers(headers),
         )
         .await;
     phase_metrics.publish.record(publish_started);
     let confirmation = publish_result?;
     let confirm_started = phase_metrics.start();
-    let confirmation_result = confirmation.await;
+    let confirmation_result = tokio::time::timeout(
+        Duration::from_millis(config.relay_confirm_timeout_ms.max(1)),
+        confirmation,
+    )
+    .await;
     phase_metrics.confirm.record(confirm_started);
-    let confirmation = confirmation_result?;
+    let confirmation = match confirmation_result {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "outbox publish confirmation timed out"
+            ))
+        }
+    };
     let acknowledged = confirmation.is_ack();
     let returned = confirmation.take_message();
     if !acknowledged || returned.is_some() {
         return Err(anyhow::anyhow!(
             "outbox publish was not confirmed as routed"
         ));
+    }
+    Ok(())
+}
+
+async fn heartbeat_relay_if_due(
+    repo: &LedgerRepository,
+    fence: &mut Option<RelayFence>,
+    last_heartbeat: &mut Instant,
+    config: &Config,
+) -> anyhow::Result<()> {
+    if let Some(current) = *fence {
+        if last_heartbeat.elapsed()
+            >= Duration::from_millis(config.relay_heartbeat_ms.max(1))
+        {
+            repo.heartbeat_relay_leadership(
+                current,
+                Duration::from_millis(config.relay_lease_ms.max(1)),
+            )
+            .await?;
+            *last_heartbeat = Instant::now();
+        }
     }
     Ok(())
 }
@@ -216,6 +257,7 @@ pub async fn run_relay(
     breaker: CircuitBreaker,
 ) {
     let mut phase_metrics = RelayPhaseMetrics::new(config.relay_phase_metrics);
+    let relay_owner = Uuid::now_v7();
     loop {
         if control.is_paused() || breaker.is_open() {
             sleep_with_metrics(
@@ -225,13 +267,20 @@ pub async fn run_relay(
             .await;
             continue;
         }
-        if let Err(err) =
-            run_connection(&config, &repo, &control, &breaker, &mut phase_metrics).await
+        if let Err(err) = run_connection(
+            &config,
+            &repo,
+            &control,
+            &breaker,
+            &mut phase_metrics,
+            relay_owner,
+        )
+        .await
         {
             breaker.record_failure();
             warn!(error = %err, "outbox relay disconnected; retrying");
             sleep_with_metrics(
-                Duration::from_millis(config.outbox_poll_ms.max(10)),
+                Duration::from_millis(config.relay_retry_backoff_ms.max(10)),
                 &mut phase_metrics,
             )
             .await;
@@ -245,6 +294,7 @@ async fn run_connection(
     control: &WriterControl,
     breaker: &CircuitBreaker,
     phase_metrics: &mut RelayPhaseMetrics,
+    relay_owner: Uuid,
 ) -> anyhow::Result<()> {
     let connection = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
     let channel = connection.create_channel().await?;
@@ -252,9 +302,22 @@ async fn run_connection(
     channel
         .confirm_select(ConfirmSelectOptions::default())
         .await?;
+    let mut fence = if repo.is_fenced() {
+        Some(
+            repo.acquire_relay_leadership(
+                relay_owner,
+                Duration::from_millis(config.relay_lease_ms.max(1)),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let mut last_heartbeat = Instant::now();
     info!("outbox relay connected");
 
     loop {
+        heartbeat_relay_if_due(repo, &mut fence, &mut last_heartbeat, config).await?;
         if control.is_paused() || breaker.is_open() {
             sleep_with_metrics(
                 Duration::from_millis(config.outbox_poll_ms.max(10)),
@@ -293,8 +356,28 @@ async fn run_connection(
             if control.is_paused() || breaker.is_open() {
                 break;
             }
+            heartbeat_relay_if_due(repo, &mut fence, &mut last_heartbeat, config).await?;
+            let attempt = repo
+                .record_publish_attempt(record.command_id, fence)
+                .await?;
+            let max_attempts = config.relay_max_publish_attempts.max(1);
+            if attempt > max_attempts {
+                let error = format!("publish attempt limit exceeded after {attempt} attempts");
+                repo.mark_publish_resolution_pending(record.command_id, &error, fence)
+                    .await?;
+                continue;
+            }
             if let Err(err) = publish_record(config, &channel, &record, phase_metrics).await {
-                flush_confirmed(repo, &mut confirmed, phase_metrics)
+                let message = err.to_string();
+                repo.record_publish_error(record.command_id, &message, fence)
+                    .await?;
+                if attempt >= max_attempts {
+                    repo.mark_publish_resolution_pending(record.command_id, &message, fence)
+                        .await?;
+                    flush_confirmed(repo, &mut confirmed, phase_metrics, fence).await?;
+                    continue;
+                }
+                flush_confirmed(repo, &mut confirmed, phase_metrics, fence)
                     .await
                     .with_context(|| {
                         format!("failed to flush confirmed outbox records after: {err}")
@@ -303,7 +386,7 @@ async fn run_connection(
             }
             confirmed.push(record.command_id);
         }
-        flush_confirmed(repo, &mut confirmed, phase_metrics).await?;
+        flush_confirmed(repo, &mut confirmed, phase_metrics, fence).await?;
         phase_metrics.maybe_log();
     }
 }

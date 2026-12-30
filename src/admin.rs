@@ -4,7 +4,7 @@ use lapin::{
         QueueDeclareOptions,
     },
     types::{AMQPValue, FieldTable},
-    Channel,
+    BasicProperties, Channel,
 };
 use serde::Serialize;
 
@@ -160,4 +160,43 @@ where
     }
 
     Ok(replayed)
+}
+
+pub async fn replay_sequence(
+    channel: &Channel,
+    exchange: &str,
+    queue: &str,
+    payload: &serde_json::Value,
+    sequence: i64,
+) -> anyhow::Result<()> {
+    let payload = serde_json::to_vec(payload)?;
+    let mut headers = FieldTable::default();
+    headers.insert(
+        "x-ledger-sequence".into(),
+        AMQPValue::LongString(sequence.to_string().into()),
+    );
+    headers.insert("x-ledger-replay".into(), AMQPValue::Boolean(true));
+    let confirmation = channel
+        .basic_publish(
+            exchange,
+            queue,
+            BasicPublishOptions {
+                mandatory: true,
+                ..Default::default()
+            },
+            &payload,
+            BasicProperties::default()
+                .with_delivery_mode(2)
+                .with_headers(headers),
+        )
+        .await?
+        .await?;
+    let acknowledged = confirmation.is_ack();
+    let returned = confirmation.take_message();
+    if !acknowledged || returned.is_some() {
+        return Err(anyhow::anyhow!(
+            "sequence replay was not confirmed as routed"
+        ));
+    }
+    Ok(())
 }

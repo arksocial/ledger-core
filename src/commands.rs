@@ -15,6 +15,7 @@ pub struct ParsedCommand {
     pub payload_hash: Uuid,
     pub durable: bool,
     pub replay: bool,
+    pub sequence: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +109,7 @@ pub fn parse_command_with_replay(
         payload_hash,
         durable,
         replay,
+        sequence: None,
     })
 }
 

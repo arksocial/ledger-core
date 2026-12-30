@@ -149,6 +149,10 @@ Important variables:
 - `CIRCUIT_BREAKER_THRESHOLD`, `CIRCUIT_BREAKER_RESET_MS` — infrastructure failure protection
 - `WRITER_LEASE_MS`, `WRITER_HEARTBEAT_MS` — database writer lease and renewal interval; heartbeat must be positive and shorter than the lease
 - `RECONCILIATION_ENABLED`, `RECONCILIATION_INTERVAL_MS` — scheduled drift checks
+- `SEQUENCING_ENABLED` — opt-in strict-order sequencing; default `false`
+- `SEQUENCE_BUFFER_MAX_COUNT`, `SEQUENCE_BUFFER_MAX_BYTES` — sequenced reorder-buffer bounds
+- `RELAY_LEASE_MS`, `RELAY_HEARTBEAT_MS` — independent relay lease and renewal interval
+- `RELAY_MAX_PUBLISH_ATTEMPTS`, `RELAY_RETRY_BACKOFF_MS`, `RELAY_CONFIRM_TIMEOUT_MS` — durable publish retry and confirmation bounds
 
 ## Project Structure
 
@@ -182,7 +186,8 @@ Important variables:
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
 - `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.
-- `outbox_relay_e2e_test` — verifies crash recovery before batched outbox status flushing, duplicate publication, and idempotent ledger execution.
+- `outbox_relay_e2e_test` — verifies crash recovery before batched outbox status flushing, duplicate publication, sequence headers, and idempotent ledger execution.
+- `sequencing_e2e_test` — verifies concurrent sequence allocation, relay fencing, out-of-order delivery, full relay/consumer sequencing, same-sequence replay, invalid payloads, receipt reconciliation, and retry-exhaustion blocking.
 - `idempotency_e2e_test` — verifies account-configuration conflicts and payload binding for regular, batch, hold, FX, revaluation, and reversal commands.
 - `atomic_journal_e2e_test` — verifies final-net validation for repeated accounts, ordered snapshots, invalid-final rollback, sequential batches, frozen-entry checks, version increments, and overflow isolation.
 - `writer_fencing_e2e_test` — verifies leader election, lease expiry, stale-writer fencing, token growth, release/reacquisition, and simultaneous startup.

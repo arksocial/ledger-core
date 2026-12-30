@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,15 +52,26 @@ pub async fn run_single_writer(
         if let Some(owner) = repo.writer_owner_id() {
             info!(owner = %owner, "writer leadership acquired");
         }
-        match run_writer(
-            config,
-            repo.clone(),
-            metrics.clone(),
-            breaker.clone(),
-            writer_control.clone(),
-        )
-        .await
-        {
+        let result = if config.sequencing_enabled {
+            run_sequenced_writer(
+                config,
+                repo.clone(),
+                metrics.clone(),
+                breaker.clone(),
+                writer_control.clone(),
+            )
+            .await
+        } else {
+            run_writer(
+                config,
+                repo.clone(),
+                metrics.clone(),
+                breaker.clone(),
+                writer_control.clone(),
+            )
+            .await
+        };
+        match result {
             Ok(()) => return Ok(()),
             Err(err) if err.is_writer_leadership() => {
                 warn!(error = %err, "writer leadership lost; re-entering election");
@@ -97,6 +109,150 @@ fn parse_pending_delivery(delivery: Delivery, metrics: &OperationalMetrics) -> P
         parsed,
         parse_error,
         started,
+    }
+}
+
+struct SequencedDelivery {
+    pending: PendingDelivery,
+    sequence: i64,
+    bytes: usize,
+}
+
+struct SequencedBuffer {
+    items: BTreeMap<i64, SequencedDelivery>,
+    bytes: usize,
+}
+
+fn sequence_header(delivery: &Delivery) -> Result<i64, LedgerError> {
+    let headers = delivery.properties.headers();
+    let value = headers
+        .as_ref()
+        .and_then(|headers| headers.inner().get("x-ledger-sequence"))
+        .ok_or_else(|| {
+            LedgerError::Validation("missing x-ledger-sequence header".into())
+        })?;
+    let text = match value {
+        AMQPValue::LongString(value) => std::str::from_utf8(value.as_bytes())
+            .map_err(|err| LedgerError::Validation(format!("invalid sequence header: {err}")))?,
+        AMQPValue::ShortString(value) => value.as_str(),
+        _ => {
+            return Err(LedgerError::Validation(
+                "x-ledger-sequence must be a decimal string".into(),
+            ))
+        }
+    };
+    let sequence = text.parse::<i64>().map_err(|err| {
+        LedgerError::Validation(format!("invalid x-ledger-sequence header: {err}"))
+    })?;
+    if sequence <= 0 {
+        return Err(LedgerError::Validation(
+            "x-ledger-sequence must be positive".into(),
+        ));
+    }
+    Ok(sequence)
+}
+
+fn parse_sequenced_delivery(
+    delivery: Delivery,
+    metrics: &OperationalMetrics,
+    sequence: i64,
+) -> SequencedDelivery {
+    let bytes = delivery.data.len();
+    let mut pending = parse_pending_delivery(delivery, metrics);
+    if let Some(parsed) = pending.parsed.as_mut() {
+        parsed.sequence = Some(sequence);
+    }
+    SequencedDelivery {
+        pending,
+        sequence,
+        bytes,
+    }
+}
+
+async fn requeue_sequenced_buffer(
+    buffer: &mut SequencedBuffer,
+) -> Result<(), LedgerError> {
+    let pending = std::mem::take(&mut buffer.items);
+    buffer.bytes = 0;
+    for (_, item) in pending {
+        nack(&item.pending.delivery, true).await?;
+    }
+    Ok(())
+}
+
+async fn process_sequenced_delivery(
+    config: &Config,
+    repo: &LedgerRepository,
+    metrics: &OperationalMetrics,
+    breaker: &CircuitBreaker,
+    item: SequencedDelivery,
+) -> Result<(), LedgerError> {
+    let SequencedDelivery { pending, sequence, .. } = item;
+    let PendingDelivery {
+        delivery,
+        parsed,
+        parse_error,
+        started,
+    } = pending;
+    if let Some(err) = parse_error {
+        metrics.invalid_payload();
+        metrics.command_failed(started.elapsed(), true);
+        if let Err(fail_err) = repo.fail_sequence(sequence, &err.to_string()).await {
+            nack(&delivery, true).await?;
+            return Err(fail_err);
+        }
+        warn!(error = %err, sequence, "invalid payload: recording permanent sequence outcome");
+        nack(&delivery, false).await?;
+        return Ok(());
+    }
+    let parsed = parsed.expect("valid sequenced deliveries must have a parsed command");
+    let command_id = parsed.envelope.command_id;
+    let command_type = commands::command_type(&parsed.envelope.command);
+    match repo.execute_command(&parsed).await {
+        Ok(execution) => {
+            breaker.record_success();
+            metrics.command_succeeded(started.elapsed());
+            log_execution(command_id, command_type, &execution);
+            delivery.ack(BasicAckOptions::default()).await?;
+            Ok(())
+        }
+        Err(err) if err.is_writer_leadership() => {
+            warn!(error = %err, sequence, "writer leadership lost during sequenced command");
+            nack(&delivery, true).await?;
+            Err(err)
+        }
+        Err(err) if err.is_permanent() => {
+            metrics.command_failed(started.elapsed(), true);
+            warn!(error = %err, sequence, "permanent error: recording sequence outcome and routing to DLQ");
+            nack(&delivery, false).await?;
+            Ok(())
+        }
+        Err(err) => {
+            metrics.command_failed(started.elapsed(), false);
+            breaker.record_failure();
+            let attempt = match repo.record_command_attempt(command_id, &err).await {
+                Ok(attempt) => attempt,
+                Err(record_err) if record_err.is_writer_leadership() => {
+                    nack(&delivery, true).await?;
+                    return Err(record_err);
+                }
+                Err(record_err) => {
+                    nack(&delivery, true).await?;
+                    return Err(record_err);
+                }
+            };
+            if attempt > config.max_retries {
+                repo.mark_sequence_pending(sequence, command_id, &err.to_string())
+                    .await?;
+                warn!(command_id = %command_id, sequence, attempt, "retry limit reached: blocking sequence for operator resolution");
+                nack(&delivery, false).await?;
+                Ok(())
+            } else {
+                nack(&delivery, true).await?;
+                tokio::time::sleep(retry_backoff(config.retry_backoff_ms, attempt)).await;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -412,6 +568,221 @@ async fn run_writer(
             }
         }
     }
+}
+
+async fn run_sequenced_writer(
+    config: &Config,
+    repo: LedgerRepository,
+    metrics: Arc<OperationalMetrics>,
+    breaker: CircuitBreaker,
+    writer_control: WriterControl,
+) -> Result<(), LedgerError> {
+    let conn = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
+    let channel: Channel = conn.create_channel().await?;
+    setup_topology(&channel, config).await?;
+    let prefetch = config.prefetch_count.max(1) as usize;
+    channel
+        .basic_qos(prefetch as u16, BasicQosOptions::default())
+        .await?;
+    let consumer_tag = repo
+        .writer_owner_id()
+        .map(|owner| format!("ledger-sequenced-writer:{owner}"))
+        .unwrap_or_else(|| "ledger-sequenced-writer".into());
+    let mut consumer = channel
+        .basic_consume(
+            &config.queue_name,
+            &consumer_tag,
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+    let mut buffer = SequencedBuffer {
+        items: BTreeMap::new(),
+        bytes: 0,
+    };
+    info!(
+        queue = %config.queue_name,
+        prefetch = prefetch,
+        "sequenced single-writer consumer started"
+    );
+
+    loop {
+        repo.acquire_writer_leadership().await?;
+        if writer_control.is_paused() || breaker.is_open() {
+            requeue_sequenced_buffer(&mut buffer).await?;
+            if writer_control.is_paused() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            } else {
+                let snapshot = breaker.snapshot();
+                tokio::time::sleep(Duration::from_millis(snapshot.retry_after_ms.max(100))).await;
+            }
+            continue;
+        }
+
+        repo.advance_resolved_sequences().await?;
+        let next_sequence = repo.consumer_next_sequence().await?;
+        if let Some(outcome) = repo.sequence_outcome(next_sequence).await? {
+            if outcome.status.as_deref() == Some("pending") {
+                if let Some(item) = buffer.items.remove(&next_sequence) {
+                    buffer.bytes = buffer.bytes.saturating_sub(item.bytes);
+                    nack(&item.pending.delivery, false).await?;
+                }
+                tokio::time::sleep(Duration::from_millis(config.retry_backoff_ms.max(100))).await;
+                continue;
+            }
+        }
+        if let Some(item) = buffer.items.remove(&next_sequence) {
+            buffer.bytes = buffer.bytes.saturating_sub(item.bytes);
+            route_sequenced_delivery(
+                config,
+                &repo,
+                &metrics,
+                &breaker,
+                item,
+                next_sequence,
+                &mut buffer,
+            )
+            .await?;
+            continue;
+        }
+
+        let delivery = match tokio::time::timeout(
+            Duration::from_millis(config.writer_heartbeat_ms.max(1)),
+            consumer.next(),
+        )
+        .await
+        {
+            Err(_) => continue,
+            Ok(Some(Ok(delivery))) => delivery,
+            Ok(Some(Err(err))) => {
+                breaker.record_failure();
+                error!(error = %err, "failed to receive sequenced delivery from RabbitMQ");
+                continue;
+            }
+            Ok(None) => {
+                return Err(LedgerError::Transient(
+                    "RabbitMQ sequenced consumer stopped".into(),
+                ))
+            }
+        };
+        let sequence = match sequence_header(&delivery) {
+            Ok(sequence) => sequence,
+            Err(err) => {
+                metrics.command_received();
+                metrics.invalid_payload();
+                metrics.command_failed(Duration::ZERO, true);
+                warn!(error = %err, "invalid sequence metadata: routing to DLQ");
+                nack(&delivery, false).await?;
+                continue;
+            }
+        };
+        let item = parse_sequenced_delivery(delivery, &metrics, sequence);
+        let next_sequence = repo.consumer_next_sequence().await?;
+        route_sequenced_delivery(
+            config,
+            &repo,
+            &metrics,
+            &breaker,
+            item,
+            next_sequence,
+            &mut buffer,
+        )
+        .await?;
+    }
+}
+
+async fn route_sequenced_delivery(
+    config: &Config,
+    repo: &LedgerRepository,
+    metrics: &OperationalMetrics,
+    breaker: &CircuitBreaker,
+    item: SequencedDelivery,
+    next_sequence: i64,
+    buffer: &mut SequencedBuffer,
+) -> Result<(), LedgerError> {
+    let sequence = item.sequence;
+    if sequence < next_sequence {
+        let PendingDelivery {
+            delivery,
+            parsed,
+            parse_error,
+            ..
+        } = item.pending;
+        if parse_error.is_some() {
+            return nack(&delivery, false).await;
+        }
+        let parsed = parsed.expect("valid late deliveries must have a parsed command");
+        let outcome = repo.sequence_outcome(sequence).await?;
+        if let Some(outcome) = outcome {
+            if matches!(outcome.status.as_deref(), Some("succeeded" | "failed_permanent"))
+                && outcome.command_id == parsed.envelope.command_id
+                && outcome.payload_hash == parsed.payload_hash
+            {
+                return delivery.ack(BasicAckOptions::default()).await.map_err(Into::into);
+            }
+        }
+        warn!(sequence, "late delivery does not match a durable terminal outcome");
+        return nack(&delivery, false).await;
+    }
+
+    if sequence > next_sequence {
+        if buffer.items.contains_key(&sequence) {
+            return nack(&item.pending.delivery, false).await;
+        }
+        if buffer.items.len() >= config.sequence_buffer_max_count.max(1)
+            || buffer.bytes.saturating_add(item.bytes) > config.sequence_buffer_max_bytes.max(1)
+        {
+            nack(&item.pending.delivery, true).await?;
+            tokio::time::sleep(retry_backoff(config.retry_backoff_ms, 1)).await;
+            return Ok(());
+        }
+        buffer.bytes = buffer.bytes.saturating_add(item.bytes);
+        buffer.items.insert(sequence, item);
+        return Ok(());
+    }
+
+    let outcome = repo.sequence_outcome(sequence).await?;
+    if let Some(outcome) = outcome {
+        match outcome.status.as_deref() {
+            Some("pending") => {
+                warn!(sequence, "sequence has a pending resolution; routing delivery to DLQ");
+                return nack(&item.pending.delivery, false).await;
+            }
+            Some("succeeded" | "failed_permanent") => {
+                let PendingDelivery {
+                    delivery,
+                    parsed,
+                    parse_error,
+                    ..
+                } = item.pending;
+                if parse_error.is_none() {
+                    if let Some(parsed) = parsed {
+                        if outcome.command_id == parsed.envelope.command_id
+                            && outcome.payload_hash == parsed.payload_hash
+                        {
+                            return delivery
+                                .ack(BasicAckOptions::default())
+                                .await
+                                .map_err(Into::into);
+                        }
+                    }
+                }
+                return nack(&delivery, false).await;
+            }
+            Some("replay_requested")
+                if !item
+                    .pending
+                    .parsed
+                    .as_ref()
+                    .map(|parsed| parsed.replay)
+                    .unwrap_or(false) =>
+            {
+                return nack(&item.pending.delivery, false).await;
+            }
+            _ => {}
+        }
+    }
+    process_sequenced_delivery(config, repo, metrics, breaker, item).await
 }
 
 fn is_replay(delivery: &Delivery) -> bool {

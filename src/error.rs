@@ -46,6 +46,12 @@ pub enum LedgerError {
     #[error("writer leadership was lost or fenced")]
     WriterFenced,
 
+    #[error("relay leadership is held by another instance")]
+    RelayNotLeader,
+
+    #[error("relay leadership was lost or fenced")]
+    RelayFenced,
+
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
@@ -59,6 +65,10 @@ pub enum LedgerError {
 impl LedgerError {
     pub fn is_writer_leadership(&self) -> bool {
         matches!(self, Self::WriterNotLeader | Self::WriterFenced)
+    }
+
+    pub fn is_relay_leadership(&self) -> bool {
+        matches!(self, Self::RelayNotLeader | Self::RelayFenced)
     }
 
     /// Distinguishes permanent business/validation errors (send to DLQ)

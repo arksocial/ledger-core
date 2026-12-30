@@ -224,6 +224,8 @@ make test
 make clippy
 ```
 
+GitHub Actions runs `cargo check --all-targets`, `cargo test --all-targets --quiet`, and `cargo clippy --all-targets -- -D warnings` on pushes to `main` and pull requests. The service-backed integration binaries below still require local PostgreSQL and RabbitMQ and are not run by this workflow.
+
 With PostgreSQL, RabbitMQ, and the ledger engine running, execute the FX end-to-end test:
 
 ```bash

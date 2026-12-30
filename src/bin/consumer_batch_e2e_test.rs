@@ -290,6 +290,50 @@ async fn main() -> anyhow::Result<()> {
     fenced.release_writer_leadership().await?;
     println!("batch_fencing=ok");
 
+    let duplicate_key = format!("consumer-batch:duplicate:{run_id}");
+    let duplicate_first = envelope(post(
+        duplicate_key.clone(),
+        &account_a,
+        &account_b,
+        -5,
+        5,
+    ));
+    let duplicate_second = envelope(post(
+        duplicate_key.clone(),
+        &account_a,
+        &account_b,
+        -5,
+        5,
+    ));
+    anyhow::ensure!(
+        duplicate_first.command_id != duplicate_second.command_id,
+        "duplicate test commands must have different command IDs"
+    );
+    let duplicate_results = repo
+        .execute_post_transaction_batch(&[
+            parsed(&duplicate_first)?,
+            parsed(&duplicate_second)?,
+        ])
+        .await?;
+    anyhow::ensure!(
+        matches!(&duplicate_results[0], Ok(execution) if !execution.replayed),
+        "first duplicate command should post"
+    );
+    anyhow::ensure!(
+        matches!(&duplicate_results[1], Ok(execution) if execution.replayed),
+        "second duplicate command should replay"
+    );
+    anyhow::ensure!(transaction_count(&pool, &duplicate_key).await? == 1);
+    anyhow::ensure!(balance(&pool, &account_a).await? == 820);
+    anyhow::ensure!(balance(&pool, &account_b).await? == 180);
+    anyhow::ensure!(
+        receipt_status(&pool, duplicate_first.command_id).await? == "succeeded"
+    );
+    anyhow::ensure!(
+        receipt_status(&pool, duplicate_second.command_id).await? == "succeeded"
+    );
+    println!("batch_same_key_idempotency=ok");
+
     let create = CommandEnvelope::new(LedgerCommand::CreateAccount(CreateAccountCmd {
         code: format!("consumer-batch:not-allowed:{run_id}"),
         currency: "USD".into(),

@@ -2,14 +2,16 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use lapin::{
     options::{BasicPublishOptions, ConfirmSelectOptions},
-    BasicProperties, Connection, ConnectionProperties,
+    BasicProperties, Channel, Connection, ConnectionProperties,
 };
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db::LedgerRepository;
+use crate::db::{LedgerRepository, OutboxRecord};
 use crate::queue::setup_topology;
 use crate::resilience::{CircuitBreaker, WriterControl};
 
@@ -151,6 +153,62 @@ async fn sleep_with_metrics(duration: Duration, metrics: &mut RelayPhaseMetrics)
     metrics.maybe_log();
 }
 
+async fn flush_confirmed(
+    repo: &LedgerRepository,
+    confirmed: &mut Vec<Uuid>,
+    phase_metrics: &mut RelayPhaseMetrics,
+) -> anyhow::Result<()> {
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let started = phase_metrics.start();
+    let result = repo.mark_outbox_sent_batch(confirmed).await;
+    phase_metrics.mark_sent.record(started);
+    result?;
+    phase_metrics.records = phase_metrics
+        .records
+        .saturating_add(u64::try_from(confirmed.len()).unwrap_or(u64::MAX));
+    confirmed.clear();
+    phase_metrics.maybe_log();
+    Ok(())
+}
+
+async fn publish_record(
+    config: &Config,
+    channel: &Channel,
+    record: &OutboxRecord,
+    phase_metrics: &mut RelayPhaseMetrics,
+) -> anyhow::Result<()> {
+    let payload = serde_json::to_vec(&record.payload)?;
+    let publish_started = phase_metrics.start();
+    let publish_result = channel
+        .basic_publish(
+            &config.exchange_name,
+            &config.queue_name,
+            BasicPublishOptions {
+                mandatory: true,
+                ..Default::default()
+            },
+            &payload,
+            BasicProperties::default().with_delivery_mode(2),
+        )
+        .await;
+    phase_metrics.publish.record(publish_started);
+    let confirmation = publish_result?;
+    let confirm_started = phase_metrics.start();
+    let confirmation_result = confirmation.await;
+    phase_metrics.confirm.record(confirm_started);
+    let confirmation = confirmation_result?;
+    let acknowledged = confirmation.is_ack();
+    let returned = confirmation.take_message();
+    if !acknowledged || returned.is_some() {
+        return Err(anyhow::anyhow!(
+            "outbox publish was not confirmed as routed"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run_relay(
     config: Config,
     repo: LedgerRepository,
@@ -230,44 +288,22 @@ async fn run_connection(
             continue;
         }
 
+        let mut confirmed = Vec::new();
         for record in records {
             if control.is_paused() || breaker.is_open() {
                 break;
             }
-            let payload = serde_json::to_vec(&record.payload)?;
-            let publish_started = phase_metrics.start();
-            let publish_result = channel
-                .basic_publish(
-                    &config.exchange_name,
-                    &config.queue_name,
-                    BasicPublishOptions {
-                        mandatory: true,
-                        ..Default::default()
-                    },
-                    &payload,
-                    BasicProperties::default().with_delivery_mode(2),
-                )
-                .await;
-            phase_metrics.publish.record(publish_started);
-            let confirmation = publish_result?;
-            let confirm_started = phase_metrics.start();
-            let confirmation_result = confirmation.await;
-            phase_metrics.confirm.record(confirm_started);
-            let confirmation = confirmation_result?;
-            let acknowledged = confirmation.is_ack();
-            let returned = confirmation.take_message();
-            if !acknowledged || returned.is_some() {
-                return Err(anyhow::anyhow!(
-                    "outbox publish was not confirmed as routed"
-                ));
+            if let Err(err) = publish_record(config, &channel, &record, phase_metrics).await {
+                flush_confirmed(repo, &mut confirmed, phase_metrics)
+                    .await
+                    .with_context(|| {
+                        format!("failed to flush confirmed outbox records after: {err}")
+                    })?;
+                return Err(err);
             }
-            let mark_started = phase_metrics.start();
-            let mark_result = repo.mark_outbox_sent(record.command_id).await;
-            phase_metrics.mark_sent.record(mark_started);
-            mark_result?;
-            phase_metrics.records = phase_metrics.records.saturating_add(1);
-            phase_metrics.maybe_log();
+            confirmed.push(record.command_id);
         }
+        flush_confirmed(repo, &mut confirmed, phase_metrics).await?;
         phase_metrics.maybe_log();
     }
 }

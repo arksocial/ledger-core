@@ -189,7 +189,7 @@ Replay uses isolated admin channels, serialized replay requests, mandatory routi
 }
 ```
 
-The API stores the envelope in `command_outbox` before returning `202`. The relay publishes with broker confirmation and mandatory routing, then marks the row `sent`. A crash after publish can cause a duplicate delivery, but the command ID and payload hash make processing idempotent. Reusing an ID with a different payload is rejected. Ordinary duplicate requests return the original receipt; a confirmed DLQ replay adds `x-ledger-replay: true` so a permanently failed command can be retried after correcting its cause.
+The API stores the envelope in `command_outbox` before returning `202`. The relay publishes sequentially with broker confirmation and mandatory routing, collects confirmed command IDs, and marks them `sent` in one bounded batch (up to the existing outbox fetch limit, capped at `1,000`), flushing on batch completion, pause, or error. A crash after publish but before that flush can cause duplicate deliveries for the unmarked batch; the command ID and payload hash make processing idempotent. Delivery remains at-least-once. Reusing an ID with a different payload is rejected. Ordinary duplicate requests return the original receipt; a confirmed DLQ replay adds `x-ledger-replay: true` so a permanently failed command can be retried after correcting its cause.
 
 New transaction and hold records also bind their domain idempotency keys to payload hashes. Reusing one of those keys with a different payload is rejected. Legacy rows without a stored hash retain their previous replay behavior.
 
@@ -215,7 +215,7 @@ During an upgrade, drain old unfenced consumers before starting fenced instances
 
 Transient retries are counted as separate attempts. The top-level `failsafe` object reports `writer_paused` and circuit-breaker state. Metrics contain no command payloads, tokens, or other secrets.
 
-Set `RELAY_PHASE_METRICS=true` to emit process-local relay phase latency summaries every five seconds. The summaries cover outbox fetches, publish calls, publisher-confirmation waits, `mark_outbox_sent` database updates, and polling sleeps. Each phase retains only the latest 4,096 samples and reports count, average, p50, p95, p99, and maximum latency in milliseconds. The flag defaults to `false` and does not log command payloads.
+Set `RELAY_PHASE_METRICS=true` to emit process-local relay phase latency summaries every five seconds. The summaries cover outbox fetches, publish calls, publisher-confirmation waits, batched outbox status updates, and polling sleeps. Each status-update sample represents one batch. Each phase retains only the latest 4,096 samples and reports count, average, p50, p95, p99, and maximum latency in milliseconds. The flag defaults to `false` and does not log command payloads.
 
 ## Verification
 
@@ -271,6 +271,14 @@ cargo run --bin failsafe_e2e_test
 ```
 
 It verifies outbox deduplication, receipt replay, permanent-failure receipts, retry persistence, and reconciliation pause/resume.
+
+With PostgreSQL and RabbitMQ running, execute the outbox relay integration test:
+
+```bash
+cargo run --bin outbox_relay_e2e_test
+```
+
+It verifies confirmed-publish crash recovery before a batched status flush, batched `sent_at` updates, duplicate publication, and idempotent ledger execution.
 
 With PostgreSQL running, execute the idempotency integration test:
 

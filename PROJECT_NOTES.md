@@ -18,6 +18,7 @@ API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> Postgr
 - `LedgerRepository::new` enables fencing by default. `new_unfenced` is reserved for isolated tests and benchmarks and bypasses leader election; it is not a production writer mode. Drain old unfenced consumers before upgrading, and keep isolated unfenced workloads on a separate database with no active engine.
 - Single and mixed-command deliveries execute one command per database transaction with receipt tracking. Regular-post batches retain per-command savepoints, receipts, idempotency checks, and ordered results inside the outer batch transaction.
 - The repository batch API remains available for benchmarks and direct callers. The durable consumer uses its bounded regular-post batch executor when batching is enabled.
+- The relay keeps sequential confirmed publishes and batches outbox status updates up to the existing fetch bound. A crash before the flush leaves rows pending for idempotent republishing; delivery remains at-least-once.
 
 ## Supported Commands
 
@@ -181,6 +182,7 @@ Important variables:
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
 - `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.
+- `outbox_relay_e2e_test` — verifies crash recovery before batched outbox status flushing, duplicate publication, and idempotent ledger execution.
 - `idempotency_e2e_test` — verifies account-configuration conflicts and payload binding for regular, batch, hold, FX, revaluation, and reversal commands.
 - `atomic_journal_e2e_test` — verifies final-net validation for repeated accounts, ordered snapshots, invalid-final rollback, sequential batches, frozen-entry checks, version increments, and overflow isolation.
 - `writer_fencing_e2e_test` — verifies leader election, lease expiry, stale-writer fencing, token growth, release/reacquisition, and simultaneous startup.

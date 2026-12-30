@@ -372,6 +372,19 @@ impl LedgerRepository {
         Ok(())
     }
 
+    pub async fn mark_outbox_sent_batch(&self, command_ids: &[Uuid]) -> Result<(), LedgerError> {
+        if command_ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE command_outbox SET status = 'sent', sent_at = NOW() WHERE command_id = ANY($1)",
+        )
+        .bind(command_ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn command_attempt_count(&self, command_id: Uuid) -> Result<u32, LedgerError> {
         let row = sqlx::query("SELECT attempt_count FROM command_attempts WHERE command_id = $1")
             .bind(command_id)

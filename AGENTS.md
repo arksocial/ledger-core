@@ -34,6 +34,22 @@
 - Use deterministic lock ordering when multiple accounts or rows must be locked. Analyze deadlocks, lock duration, hot-account contention, and transaction isolation explicitly.
 - Test concurrent startup, leader loss, lease expiry, stale-writer resumption, and simultaneous commands—not only single-process happy paths.
 
+## High-throughput single-writer design
+
+- The primary performance model is a high-throughput, globally fenced single writer. Preserve sequential command execution as the serialization boundary; do not confuse it with a restriction on journal shape or account reuse.
+- Distinguish **command batching** (multiple independent commands handled efficiently by the writer) from **journal composition** (multiple entries within one atomic transaction). Both are valid capabilities, but their atomicity, failure, receipt, and retry boundaries must remain explicit.
+- A journal may contain multiple entries for the same account. Duplicate account references are not inherently invalid and must not be rejected merely to simplify implementation or because the engine uses a single writer.
+- For a multi-entry journal, aggregate deltas by account for account-level validation and balance mutation, while preserving the original journal entries and their audit order. Do not collapse or discard supplied lines unless the command contract explicitly defines aggregation.
+- Validate the resulting account state for the complete atomic journal. Do not accidentally re-validate each intermediate entry as if it were a separately committed transaction, unless the product contract explicitly requires an intra-journal constraint.
+- Define the meaning of per-entry balance snapshots (such as `balance_after`) before changing their calculation. They must be deterministic, internally consistent, and documented; do not let an implementation detail silently turn a final-balance validation into intermediate availability validation.
+- Preserve checked arithmetic during aggregation and snapshot calculation. Detect overflow, underflow, invalid currency combinations, and unsupported sign/amount cases explicitly.
+- Lock each affected account at most as needed for the atomic operation, in a deterministic order. Avoid repeated database reads, locks, or updates for duplicate account lines when an account-level aggregate can safely serve the operation.
+- Keep the database transaction boundary aligned with the financial atomicity boundary. Independent commands in a command batch must not accidentally become one all-or-nothing transaction unless that is explicitly the API contract; conversely, entries in one journal must never partially commit.
+- Optimize the complete writer path: queue receive, command decode/validation, account lookup/locking, SQL round trips, journal inserts, balance updates, receipt persistence, commit, and acknowledgement. Avoid network calls or expensive policy evaluation while holding ledger locks.
+- Do not assume larger batches always improve throughput. Measure throughput, p50/p95/p99 latency, batch wait time, transaction duration, lock contention, database pool use, memory, and recovery behavior under realistic hot-account and mixed workloads.
+- Do not sacrifice fencing, atomicity, idempotency, balanced journals, currency safety, or durable receipts for throughput. Any relaxation of a correctness guarantee requires an explicit design decision and failure analysis.
+- Avoid premature partitioning or multiple writers. Establish the actual bottleneck and prove that a more complex concurrency model is needed before weakening the single-writer architecture.
+
 ## Financial operation lifecycles
 
 - Analyze operations across their full lifecycle, including repeated execution, retries, reversals, and subsequent operations.

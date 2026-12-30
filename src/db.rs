@@ -29,7 +29,7 @@ struct WriterIdentity {
 #[derive(Debug, Clone)]
 pub struct OutboxRecord {
     pub command_id: Uuid,
-    pub payload: serde_json::Value,
+    pub payload: String,
 }
 
 #[derive(Clone)]
@@ -514,7 +514,7 @@ impl LedgerRepository {
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, LedgerError> {
         let rows = sqlx::query(
             r#"
-            SELECT command_id, payload
+            SELECT command_id, payload::text AS payload
             FROM command_outbox
             WHERE status = 'pending'
             ORDER BY created_at, command_id

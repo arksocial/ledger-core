@@ -207,6 +207,22 @@ async fn main() -> anyhow::Result<()> {
         .await
         .unwrap_err();
     anyhow::ensure!(matches!(frozen, LedgerError::AccountFrozen(_)));
+    let frozen_repeated_debit = repo
+        .post_transaction(&transaction(
+            format!("balance:frozen-repeated-debit:{short_id}"),
+            vec![
+                entry(a.clone(), -50),
+                entry(b.clone(), 50),
+                entry(a.clone(), 100),
+                entry(b.clone(), -100),
+            ],
+        ))
+        .await
+        .unwrap_err();
+    anyhow::ensure!(
+        matches!(frozen_repeated_debit, LedgerError::AccountFrozen(_)),
+        "a frozen account must reject a debit leg even when its net movement is a credit"
+    );
     let frozen_hold = repo
         .hold_funds(&HoldFundsCmd {
             idempotency_key: format!("balance:frozen-hold:{short_id}"),

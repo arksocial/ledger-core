@@ -68,6 +68,18 @@
 - Benchmark the full command pipeline as well as isolated components. Compare alternatives (including broker-backed and PostgreSQL-backed queueing) using the same realistic workload before recommending architectural replacement.
 - Add operational visibility for outbox backlog and age, queue depth/lag, command rates, retries/DLQ, database pool saturation, writer leadership/fencing, and reconciliation status when changing related paths.
 
+## Product boundary and extensibility
+
+- Treat ledger-core as a low-level, reusable financial ledger engine, not a complete core-banking application or jurisdiction-specific accounting package.
+- The engine owns financial primitives and invariants: accounts, transactions, entries, balances, holds, reversals, idempotency, durable posting, concurrency control, and auditable history.
+- Banks and integrators own business workflows and policy decisions: product behavior, interest and fee calculation, treasury processes, accounting treatment, regulatory reporting, approvals, and operational schedules.
+- Expose composable, strongly typed commands and primitives for capabilities such as FX conversion, valuation adjustments, allocation, and accounting dimensions. Do not silently impose a full banking lifecycle or a single jurisdiction's accounting treatment.
+- Keep jurisdictional and institution-specific accounting rules outside the immutable core invariants. If reusable policy helpers are added, make their inputs, outputs, effective dates, versions, and audit provenance explicit; never imply that a configurable profile alone guarantees regulatory compliance.
+- Allow customization at the orchestration and policy boundary, but never allow extensions to bypass balanced posting, currency/amount validation, atomicity, idempotency, immutability, writer fencing, or other engine-enforced correctness guarantees.
+- Do not execute arbitrary customer scripts, expressions, or plugins inside the critical posting transaction. Prefer bank-owned orchestration calling a narrow, stable ledger command API.
+- Keep the core small and optimize measured hot paths. Add a primitive only when it is broadly reusable and its correctness contract can be enforced by the engine; otherwise leave it to bank-owned workflows.
+- Avoid premature microservices and plugin frameworks. Keep primitives in the existing ledger-core boundary unless measured operational or scaling evidence justifies separation.
+
 ## Agent workflow and reporting
 
 For non-trivial work, follow this sequence:

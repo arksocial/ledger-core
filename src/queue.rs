@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -181,69 +182,6 @@ async fn process_single_delivery(
     }
 }
 
-async fn process_single_batch(
-    config: &Config,
-    repo: &LedgerRepository,
-    metrics: &OperationalMetrics,
-    breaker: &CircuitBreaker,
-    writer_control: &WriterControl,
-    batch: Vec<PendingDelivery>,
-) -> Result<(), LedgerError> {
-    let mut pending = batch.into_iter();
-    while let Some(item) = pending.next() {
-        if writer_control.is_paused() || breaker.is_open() {
-            nack(&item.delivery, true).await?;
-            for remaining in pending {
-                nack(&remaining.delivery, true).await?;
-            }
-            return Ok(());
-        }
-        process_single_delivery(config, repo, metrics, breaker, item).await?;
-    }
-    Ok(())
-}
-
-async fn complete_batch_delivery(
-    metrics: &OperationalMetrics,
-    breaker: &CircuitBreaker,
-    pending: PendingDelivery,
-    result: Result<CommandExecution, LedgerError>,
-) -> Result<(), LedgerError> {
-    let PendingDelivery {
-        delivery,
-        parsed,
-        parse_error: _,
-        started,
-    } = pending;
-    let parsed = parsed.expect("batch deliveries must be parsed");
-    let command_id = parsed.envelope.command_id;
-    let command_type = commands::command_type(&parsed.envelope.command);
-    match result {
-        Ok(execution) => {
-            breaker.record_success();
-            metrics.command_succeeded(started.elapsed());
-            log_execution(command_id, command_type, &execution);
-            delivery.ack(BasicAckOptions::default()).await?;
-            Ok(())
-        }
-        Err(err) if err.is_writer_leadership() => {
-            warn!(error = %err, "writer leadership lost during batch command; requeueing");
-            nack(&delivery, true).await?;
-            Err(err)
-        }
-        Err(err) if err.is_permanent() => {
-            metrics.command_failed(started.elapsed(), true);
-            warn!(error = %err, "permanent error: routing message to DLQ");
-            nack(&delivery, false).await?;
-            Ok(())
-        }
-        Err(err) => {
-            nack(&delivery, true).await?;
-            Err(err)
-        }
-    }
-}
-
 async fn run_writer(
     config: &Config,
     repo: LedgerRepository,
@@ -353,62 +291,69 @@ async fn run_writer(
             continue;
         }
 
-        let can_batch = batch.len() > 1
-            && batch.iter().all(|pending| {
-                matches!(
-                    &pending.parsed,
-                    Some(parsed)
-                        if matches!(&parsed.envelope.command, LedgerCommand::PostTransaction(_))
-                )
-            });
-        if !can_batch {
-            let batch_len = batch.len();
-            let exec_started = Instant::now();
-            process_single_batch(
-                config,
-                &repo,
-                &metrics,
-                &breaker,
-                &writer_control,
-                batch,
-            )
-            .await?;
-            info!(
-                target: "ledger_core::queue::phase_metrics",
-                batch_len,
-                batched = false,
-                fetch_ms = %format!("{fetch_ms:.3}"),
-                exec_ms = %format!("{:.3}", exec_started.elapsed().as_secs_f64() * 1000.0),
-                "consumer batch finished"
-            );
-            continue;
-        }
-
-        let batch_len = batch.len();
-        let parsed_commands: Vec<commands::ParsedCommand> = batch
-            .iter()
-            .map(|pending| {
-                pending
-                    .parsed
-                    .clone()
-                    .expect("batch deliveries must be parsed")
-            })
-            .collect();
-        let db_started = Instant::now();
-        match repo.execute_post_transaction_batch(&parsed_commands).await {
-            Ok(results) => {
-                let db_ms = db_started.elapsed().as_secs_f64() * 1000.0;
-                if results.len() != batch.len() {
-                    for pending in &batch {
-                        nack(&pending.delivery, true).await?;
-                    }
-                    return Err(LedgerError::Transient("batch result count mismatch".into()));
+        let mut pending_queue: VecDeque<PendingDelivery> = batch.into();
+        while let Some(front) = pending_queue.front() {
+            if writer_control.is_paused() || breaker.is_open() {
+                while let Some(pending) = pending_queue.pop_front() {
+                    nack(&pending.delivery, true).await?;
                 }
-                let ack_started = Instant::now();
-                if results.iter().all(|result| result.is_ok()) {
+                break;
+            }
+            let is_post = matches!(
+                &front.parsed,
+                Some(parsed)
+                    if matches!(&parsed.envelope.command, LedgerCommand::PostTransaction(_))
+            );
+            let run_len = if is_post {
+                pending_queue
+                    .iter()
+                    .take_while(|pending| {
+                        matches!(
+                            &pending.parsed,
+                            Some(parsed)
+                                if matches!(
+                                    &parsed.envelope.command,
+                                    LedgerCommand::PostTransaction(_)
+                                )
+                        )
+                    })
+                    .count()
+            } else {
+                1
+            };
+            if run_len == 1 {
+                let pending = pending_queue.pop_front().expect("front exists");
+                process_single_delivery(config, &repo, &metrics, &breaker, pending).await?;
+                continue;
+            }
+            let run: Vec<PendingDelivery> = pending_queue.drain(..run_len).collect();
+            let run_len = run.len();
+            let parsed_commands: Vec<commands::ParsedCommand> = run
+                .iter()
+                .map(|pending| {
+                    pending
+                        .parsed
+                        .clone()
+                        .expect("batch deliveries must be parsed")
+                })
+                .collect();
+            let db_started = Instant::now();
+            match repo.execute_post_transaction_batch(&parsed_commands).await {
+                Ok(results) => {
+                    if results.len() != run_len {
+                        for pending in &run {
+                            nack(&pending.delivery, true).await?;
+                        }
+                        while let Some(pending) = pending_queue.pop_front() {
+                            nack(&pending.delivery, true).await?;
+                        }
+                        return Err(LedgerError::Transient("batch result count mismatch".into()));
+                    }
+                    let db_ms = db_started.elapsed().as_secs_f64() * 1000.0;
+                    let ack_started = Instant::now();
+                    let all_ok = results.iter().all(|result| result.is_ok());
                     let mut last_delivery = None;
-                    for (pending, result) in batch.into_iter().zip(results) {
-                        let execution = result.expect("checked all Ok");
+                    for (pending, result) in run.into_iter().zip(results) {
                         let PendingDelivery {
                             delivery,
                             parsed,
@@ -418,49 +363,61 @@ async fn run_writer(
                         let parsed = parsed.expect("batch deliveries must be parsed");
                         let command_id = parsed.envelope.command_id;
                         let command_type = commands::command_type(&parsed.envelope.command);
-                        breaker.record_success();
-                        metrics.command_succeeded(started.elapsed());
-                        log_execution(command_id, command_type, &execution);
-                        last_delivery = Some(delivery);
+                        match result {
+                            Ok(execution) => {
+                                breaker.record_success();
+                                metrics.command_succeeded(started.elapsed());
+                                log_execution(command_id, command_type, &execution);
+                                if all_ok {
+                                    last_delivery = Some(delivery);
+                                } else {
+                                    delivery.ack(BasicAckOptions::default()).await?;
+                                }
+                            }
+                            Err(err) if err.is_permanent() => {
+                                metrics.command_failed(started.elapsed(), true);
+                                warn!(error = %err, "permanent error: routing message to DLQ");
+                                nack(&delivery, false).await?;
+                            }
+                            Err(err) => {
+                                metrics.command_failed(started.elapsed(), false);
+                                breaker.record_failure();
+                                warn!(error = %err, "transient error in batch result: requeueing");
+                                nack(&delivery, true).await?;
+                            }
+                        }
                     }
                     if let Some(delivery) = last_delivery {
                         delivery
                             .ack(BasicAckOptions { multiple: true })
                             .await?;
                     }
-                } else {
-                    for (pending, result) in batch.into_iter().zip(results) {
-                        complete_batch_delivery(&metrics, &breaker, pending, result).await?;
+                    let ack_ms = ack_started.elapsed().as_secs_f64() * 1000.0;
+                    info!(
+                        target: "ledger_core::queue::phase_metrics",
+                        batch_len = run_len,
+                        batched = true,
+                        fetch_ms = %format!("{fetch_ms:.3}"),
+                        db_ms = %format!("{db_ms:.3}"),
+                        ack_ms = %format!("{ack_ms:.3}"),
+                        "consumer batch finished"
+                    );
+                }
+                Err(err) if err.is_writer_leadership() => {
+                    for pending in &run {
+                        nack(&pending.delivery, true).await?;
+                    }
+                    while let Some(pending) = pending_queue.pop_front() {
+                        nack(&pending.delivery, true).await?;
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    warn!(error = %err, "batched execution failed; falling back to single-command processing");
+                    for pending in run {
+                        process_single_delivery(config, &repo, &metrics, &breaker, pending).await?;
                     }
                 }
-                let ack_ms = ack_started.elapsed().as_secs_f64() * 1000.0;
-                info!(
-                    target: "ledger_core::queue::phase_metrics",
-                    batch_len,
-                    batched = true,
-                    fetch_ms = %format!("{fetch_ms:.3}"),
-                    db_ms = %format!("{db_ms:.3}"),
-                    ack_ms = %format!("{ack_ms:.3}"),
-                    "consumer batch finished"
-                );
-            }
-            Err(err) if err.is_writer_leadership() => {
-                for pending in &batch {
-                    nack(&pending.delivery, true).await?;
-                }
-                return Err(err);
-            }
-            Err(err) => {
-                warn!(error = %err, "batched execution failed; falling back to single-command processing");
-                process_single_batch(
-                    config,
-                    &repo,
-                    &metrics,
-                    &breaker,
-                    &writer_control,
-                    batch,
-                )
-                .await?;
             }
         }
     }

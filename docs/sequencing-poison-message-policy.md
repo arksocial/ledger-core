@@ -58,3 +58,7 @@ Two distinct failure classes must be handled differently:
 3. Approve reorder-buffer/backpressure behavior during the bounded retry window.
 
 If these semantics are not acceptable, the alternative is to keep strict sequential (non-pipelined) relay confirmation, which does not have this problem.
+
+## Follow-up (separate change)
+
+External callers currently have no API to learn a command's outcome (no `GET /commands/{command_id}` receipt/status query). Adding one would make the accepted-versus-executed model usable for bank-system integrations; it is independent of this policy and can be implemented separately.

@@ -173,12 +173,12 @@ async fn flush_confirmed(
     Ok(())
 }
 
-async fn publish_record(
+async fn publish_without_confirm(
     config: &Config,
     channel: &Channel,
     record: &OutboxRecord,
     phase_metrics: &mut RelayPhaseMetrics,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<lapin::publisher_confirm::PublisherConfirm> {
     let payload = serde_json::to_vec(&record.payload)?;
     let publish_started = phase_metrics.start();
     let publish_result = channel
@@ -194,7 +194,13 @@ async fn publish_record(
         )
         .await;
     phase_metrics.publish.record(publish_started);
-    let confirmation = publish_result?;
+    Ok(publish_result?)
+}
+
+async fn await_confirm(
+    confirmation: lapin::publisher_confirm::PublisherConfirm,
+    phase_metrics: &mut RelayPhaseMetrics,
+) -> anyhow::Result<()> {
     let confirm_started = phase_metrics.start();
     let confirmation_result = confirmation.await;
     phase_metrics.confirm.record(confirm_started);
@@ -205,6 +211,26 @@ async fn publish_record(
         return Err(anyhow::anyhow!(
             "outbox publish was not confirmed as routed"
         ));
+    }
+    Ok(())
+}
+
+async fn drain_in_flight(
+    repo: &LedgerRepository,
+    in_flight: &mut Vec<(Uuid, lapin::publisher_confirm::PublisherConfirm)>,
+    confirmed: &mut Vec<Uuid>,
+    phase_metrics: &mut RelayPhaseMetrics,
+) -> anyhow::Result<()> {
+    for (command_id, confirmation) in in_flight.drain(..) {
+        if let Err(err) = await_confirm(confirmation, phase_metrics).await {
+            flush_confirmed(repo, confirmed, phase_metrics)
+                .await
+                .with_context(|| {
+                    format!("failed to flush confirmed outbox records after: {err}")
+                })?;
+            return Err(err);
+        }
+        confirmed.push(command_id);
     }
     Ok(())
 }
@@ -288,21 +314,37 @@ async fn run_connection(
             continue;
         }
 
-        let mut confirmed = Vec::new();
+        let confirm_window = config.outbox_confirm_window.max(1);
+        let mut in_flight = Vec::with_capacity(confirm_window);
+        let mut confirmed = Vec::with_capacity(records.len());
         for record in records {
             if control.is_paused() || breaker.is_open() {
                 break;
             }
-            if let Err(err) = publish_record(config, &channel, &record, phase_metrics).await {
-                flush_confirmed(repo, &mut confirmed, phase_metrics)
-                    .await
-                    .with_context(|| {
-                        format!("failed to flush confirmed outbox records after: {err}")
-                    })?;
-                return Err(err);
+            match publish_without_confirm(config, &channel, &record, phase_metrics).await {
+                Ok(confirmation) => {
+                    in_flight.push((record.command_id, confirmation));
+                    if in_flight.len() >= confirm_window {
+                        drain_in_flight(repo, &mut in_flight, &mut confirmed, phase_metrics)
+                            .await?;
+                    }
+                }
+                Err(err) => {
+                    drain_in_flight(repo, &mut in_flight, &mut confirmed, phase_metrics)
+                        .await
+                        .with_context(|| {
+                            format!("failed to drain in-flight confirms after: {err}")
+                        })?;
+                    flush_confirmed(repo, &mut confirmed, phase_metrics)
+                        .await
+                        .with_context(|| {
+                            format!("failed to flush confirmed outbox records after: {err}")
+                        })?;
+                    return Err(err);
+                }
             }
-            confirmed.push(record.command_id);
         }
+        drain_in_flight(repo, &mut in_flight, &mut confirmed, phase_metrics).await?;
         flush_confirmed(repo, &mut confirmed, phase_metrics).await?;
         phase_metrics.maybe_log();
     }

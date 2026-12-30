@@ -37,8 +37,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .acquire_timeout(Duration::from_secs(5))
+        .max_connections(config.db_max_connections.max(1))
+        .acquire_timeout(Duration::from_millis(config.db_acquire_timeout_ms.max(100)))
         .connect(&config.database_url)
         .await?;
 
@@ -100,12 +100,18 @@ async fn main() -> anyhow::Result<()> {
                 None
             }
         };
+        let intake_tx = api::spawn_intake_batcher(
+            repo.clone(),
+            config.intake_batch_size,
+            Duration::from_millis(config.intake_batch_timeout_ms.max(1)),
+        );
         let api_context = api::AdminContext {
             connection: api_connection,
             replay_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics: Arc::clone(&operational_metrics),
             breaker: circuit_breaker.clone(),
             writer_control: writer_control.clone(),
+            intake_tx,
             amqp_url: config.amqp_url.clone(),
             exchange: config.exchange_name.clone(),
             queue: config.queue_name.clone(),

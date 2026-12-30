@@ -280,9 +280,14 @@ async fn run_writer(
 
     let batch_size = prefetch.min(1_000);
     let batch_timeout = Duration::from_millis(config.consumer_batch_timeout_ms.max(1));
+    let heartbeat_interval = Duration::from_millis(config.writer_heartbeat_ms.max(100));
+    let mut last_heartbeat = Instant::now();
 
     loop {
-        repo.acquire_writer_leadership().await?;
+        if last_heartbeat.elapsed() >= heartbeat_interval {
+            repo.acquire_writer_leadership().await?;
+            last_heartbeat = Instant::now();
+        }
         if writer_control.is_paused() {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
@@ -297,14 +302,10 @@ async fn run_writer(
             continue;
         }
 
-        let first = match tokio::time::timeout(
-            Duration::from_millis(config.writer_heartbeat_ms.max(1)),
-            consumer.next(),
-        )
-        .await
-        {
+        let first = match tokio::time::timeout(heartbeat_interval, consumer.next()).await {
             Err(_) => {
                 repo.acquire_writer_leadership().await?;
+                last_heartbeat = Instant::now();
                 continue;
             }
             Ok(Some(Ok(delivery))) => delivery,
@@ -388,8 +389,33 @@ async fn run_writer(
                     }
                     return Err(LedgerError::Transient("batch result count mismatch".into()));
                 }
-                for (pending, result) in batch.into_iter().zip(results) {
-                    complete_batch_delivery(&metrics, &breaker, pending, result).await?;
+                if results.iter().all(|result| result.is_ok()) {
+                    let mut last_delivery = None;
+                    for (pending, result) in batch.into_iter().zip(results) {
+                        let execution = result.expect("checked all Ok");
+                        let PendingDelivery {
+                            delivery,
+                            parsed,
+                            parse_error: _,
+                            started,
+                        } = pending;
+                        let parsed = parsed.expect("batch deliveries must be parsed");
+                        let command_id = parsed.envelope.command_id;
+                        let command_type = commands::command_type(&parsed.envelope.command);
+                        breaker.record_success();
+                        metrics.command_succeeded(started.elapsed());
+                        log_execution(command_id, command_type, &execution);
+                        last_delivery = Some(delivery);
+                    }
+                    if let Some(delivery) = last_delivery {
+                        delivery
+                            .ack(BasicAckOptions { multiple: true })
+                            .await?;
+                    }
+                } else {
+                    for (pending, result) in batch.into_iter().zip(results) {
+                        complete_batch_delivery(&metrics, &breaker, pending, result).await?;
+                    }
                 }
             }
             Err(err) if err.is_writer_leadership() => {

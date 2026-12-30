@@ -63,6 +63,60 @@ struct ResumeRequest {
     confirm: bool,
 }
 
+pub type IntakeItem = (
+    commands::CommandEnvelope,
+    tokio::sync::oneshot::Sender<Result<bool, crate::error::LedgerError>>,
+);
+
+pub fn spawn_intake_batcher(
+    repo: LedgerRepository,
+    batch_size: usize,
+    batch_timeout: std::time::Duration,
+) -> tokio::sync::mpsc::Sender<IntakeItem> {
+    let max_batch = batch_size.max(1);
+    let channel_cap = (max_batch * 8).max(1_024);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<IntakeItem>(channel_cap);
+    tokio::spawn(async move {
+        let mut envelopes = Vec::with_capacity(max_batch);
+        let mut responders = Vec::with_capacity(max_batch);
+        while let Some((first_env, first_resp)) = rx.recv().await {
+            envelopes.push(first_env);
+            responders.push(first_resp);
+            let deadline = tokio::time::Instant::now() + batch_timeout;
+            while envelopes.len() < max_batch {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Some((env, resp))) => {
+                        envelopes.push(env);
+                        responders.push(resp);
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            match repo.enqueue_commands_batch(&envelopes).await {
+                Ok(results) => {
+                    for (resp, result) in responders.drain(..).zip(results) {
+                        let _ = resp.send(result);
+                    }
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    for resp in responders.drain(..) {
+                        let _ = resp.send(Err(crate::error::LedgerError::Transient(
+                            message.clone(),
+                        )));
+                    }
+                }
+            }
+            envelopes.clear();
+        }
+    });
+    tx
+}
+
 #[derive(Clone)]
 pub struct AdminContext {
     pub connection: Option<Arc<Connection>>,
@@ -70,6 +124,7 @@ pub struct AdminContext {
     pub metrics: Arc<OperationalMetrics>,
     pub breaker: CircuitBreaker,
     pub writer_control: WriterControl,
+    pub intake_tx: tokio::sync::mpsc::Sender<IntakeItem>,
     pub amqp_url: String,
     pub exchange: String,
     pub queue: String,
@@ -82,69 +137,93 @@ async fn handle_connection(
     repo: LedgerRepository,
     admin_context: AdminContext,
 ) -> anyhow::Result<()> {
-    let request = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        read_request(&mut stream),
-    )
-    .await
-    {
-        Ok(Ok(request)) => request,
-        Ok(Err(err)) => {
-            return write_response(
-                &mut stream,
-                400,
-                serde_json::json!({ "error": err.to_string() }),
-            )
-            .await;
-        }
-        Err(_) => {
-            return write_response(
-                &mut stream,
-                408,
-                serde_json::json!({ "error": "request timeout" }),
-            )
-            .await;
-        }
-    };
-    let authorized = request
-        .headers
-        .get("authorization")
-        .map(|value| token_matches(value, &token))
-        .unwrap_or(false);
-    if !authorized {
-        return write_response(
-            &mut stream,
-            401,
-            serde_json::json!({ "error": "unauthorized" }),
+    let mut is_first_request = true;
+    loop {
+        let request = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read_request(&mut stream),
         )
-        .await;
-    }
-
-    let (path, query) = request
-        .path
-        .split_once('?')
-        .unwrap_or((request.path.as_str(), ""));
-    let idempotency_key = request.headers.get("idempotency-key").map(String::as_str);
-    match route(
-        &request.method,
-        path,
-        query,
-        &request.body,
-        idempotency_key,
-        &repo,
-        &admin_context,
-    )
-    .await
-    {
-        Ok((status, body)) => write_response(&mut stream, status, body).await,
-        Err(err) => {
-            tracing::error!(error = %err, "API request failed");
-            write_response(
+        .await
+        {
+            Ok(Ok(request)) => request,
+            Ok(Err(err)) => {
+                if !is_first_request && err.to_string() == "connection closed before headers" {
+                    return Ok(());
+                }
+                return write_response(
+                    &mut stream,
+                    400,
+                    serde_json::json!({ "error": err.to_string() }),
+                    false,
+                )
+                .await;
+            }
+            Err(_) => {
+                if !is_first_request {
+                    return Ok(());
+                }
+                return write_response(
+                    &mut stream,
+                    408,
+                    serde_json::json!({ "error": "request timeout" }),
+                    false,
+                )
+                .await;
+            }
+        };
+        is_first_request = false;
+        let keep_alive = !request
+            .headers
+            .get("connection")
+            .map(|value| value.eq_ignore_ascii_case("close"))
+            .unwrap_or(false);
+        let authorized = request
+            .headers
+            .get("authorization")
+            .map(|value| token_matches(value, &token))
+            .unwrap_or(false);
+        if !authorized {
+            return write_response(
                 &mut stream,
-                500,
-                serde_json::json!({ "error": "internal error" }),
+                401,
+                serde_json::json!({ "error": "unauthorized" }),
+                false,
             )
-            .await
+            .await;
+        }
+
+        let (path, query) = request
+            .path
+            .split_once('?')
+            .unwrap_or((request.path.as_str(), ""));
+        let idempotency_key = request.headers.get("idempotency-key").map(String::as_str);
+        match route(
+            &request.method,
+            path,
+            query,
+            &request.body,
+            idempotency_key,
+            &repo,
+            &admin_context,
+        )
+        .await
+        {
+            Ok((status, body)) => {
+                write_response(&mut stream, status, body, keep_alive).await?;
+                if !keep_alive {
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "API request failed");
+                return write_response(
+                    &mut stream,
+                    500,
+                    serde_json::json!({ "error": "internal error" }),
+                    false,
+                )
+                .await;
+            }
         }
     }
 }
@@ -244,18 +323,30 @@ async fn route(
                     return Ok((400, serde_json::json!({ "error": err })));
                 }
             };
-            match repo.enqueue_command(&envelope).await {
-                Ok(_) => Ok((
+            let command_id = envelope.command_id;
+            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+            if admin_context.intake_tx.send((envelope, resp_tx)).await.is_err() {
+                return Ok((
+                    503,
+                    serde_json::json!({ "error": "command intake unavailable" }),
+                ));
+            }
+            match resp_rx.await {
+                Ok(Ok(_)) => Ok((
                     202,
                     serde_json::json!({
                         "status": "accepted",
-                        "command_id": envelope.command_id,
+                        "command_id": command_id,
                     }),
                 )),
-                Err(err) if err.is_permanent() => {
+                Ok(Err(err)) if err.is_permanent() => {
                     Ok((400, serde_json::json!({ "error": err.to_string() })))
                 }
-                Err(err) => Err(err.into()),
+                Ok(Err(err)) => Err(err.into()),
+                Err(_) => Ok((
+                    503,
+                    serde_json::json!({ "error": "command intake dropped" }),
+                )),
             }
         }
         ("GET", "/health") => {
@@ -595,6 +686,7 @@ async fn write_response(
     stream: &mut TcpStream,
     status: u16,
     body: serde_json::Value,
+    keep_alive: bool,
 ) -> anyhow::Result<()> {
     let body = serde_json::to_vec(&body)?;
     let reason = match status {
@@ -608,12 +700,15 @@ async fn write_response(
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
+    let connection_header = if keep_alive { "keep-alive" } else { "close" };
     let headers = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection_header}\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes()).await?;
     stream.write_all(&body).await?;
-    stream.shutdown().await?;
+    if !keep_alive {
+        stream.shutdown().await?;
+    }
     Ok(())
 }

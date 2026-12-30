@@ -396,6 +396,121 @@ impl LedgerRepository {
         Ok(false)
     }
 
+    pub async fn enqueue_commands_batch(
+        &self,
+        envelopes: &[CommandEnvelope],
+    ) -> Result<Vec<Result<bool, LedgerError>>, LedgerError> {
+        if envelopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if envelopes.len() == 1 {
+            return Ok(vec![self.enqueue_command(&envelopes[0]).await]);
+        }
+
+        let mut command_ids = Vec::with_capacity(envelopes.len());
+        let mut command_types = Vec::with_capacity(envelopes.len());
+        let mut payloads = Vec::with_capacity(envelopes.len());
+        let mut payload_hashes = Vec::with_capacity(envelopes.len());
+        let mut seen_in_batch: HashMap<Uuid, Uuid> = HashMap::with_capacity(envelopes.len());
+        let mut per_item: Vec<Option<Result<bool, LedgerError>>> =
+            (0..envelopes.len()).map(|_| None).collect();
+        let mut insert_indices = Vec::with_capacity(envelopes.len());
+
+        for (idx, envelope) in envelopes.iter().enumerate() {
+            let payload_hash = command_hash(&envelope.command)?;
+            if let Some(first_hash) = seen_in_batch.get(&envelope.command_id) {
+                if *first_hash != payload_hash {
+                    per_item[idx] = Some(Err(LedgerError::Validation(
+                        "command ID is already associated with a different payload".into(),
+                    )));
+                } else {
+                    per_item[idx] = Some(Ok(false));
+                }
+                continue;
+            }
+            seen_in_batch.insert(envelope.command_id, payload_hash);
+            let payload = serde_json::to_value(envelope)?;
+            command_ids.push(envelope.command_id);
+            command_types.push(command_type(&envelope.command));
+            payloads.push(payload);
+            payload_hashes.push(payload_hash);
+            insert_indices.push((idx, envelope.command_id, payload_hash));
+        }
+
+        if !command_ids.is_empty() {
+            let mut tx = self.pool.begin().await?;
+            let inserted_rows = sqlx::query(
+                r#"
+                INSERT INTO command_outbox (command_id, command_type, payload, payload_hash)
+                SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::jsonb[], $4::uuid[])
+                ON CONFLICT (command_id) DO NOTHING
+                RETURNING command_id
+                "#,
+            )
+            .bind(&command_ids)
+            .bind(&command_types)
+            .bind(&payloads)
+            .bind(&payload_hashes)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let mut inserted: HashSet<Uuid> = HashSet::with_capacity(inserted_rows.len());
+            for row in inserted_rows {
+                inserted.insert(row.get("command_id"));
+            }
+
+            let mut conflict_ids = Vec::new();
+            for &(idx, command_id, _) in &insert_indices {
+                if inserted.contains(&command_id) {
+                    per_item[idx] = Some(Ok(true));
+                } else {
+                    conflict_ids.push(command_id);
+                }
+            }
+
+            if !conflict_ids.is_empty() {
+                let existing_rows = sqlx::query(
+                    "SELECT command_id, payload_hash FROM command_outbox WHERE command_id = ANY($1)",
+                )
+                .bind(&conflict_ids)
+                .fetch_all(&mut *tx)
+                .await?;
+                let mut existing_hashes: HashMap<Uuid, Uuid> =
+                    HashMap::with_capacity(existing_rows.len());
+                for row in existing_rows {
+                    let cid: Uuid = row.get("command_id");
+                    let hash: Uuid = row.get("payload_hash");
+                    existing_hashes.insert(cid, hash);
+                }
+                for &(idx, command_id, payload_hash) in &insert_indices {
+                    if per_item[idx].is_some() {
+                        continue;
+                    }
+                    match existing_hashes.get(&command_id) {
+                        Some(existing_hash) if *existing_hash == payload_hash => {
+                            per_item[idx] = Some(Ok(false));
+                        }
+                        Some(_) => {
+                            per_item[idx] = Some(Err(LedgerError::Validation(
+                                "command ID is already associated with a different payload".into(),
+                            )));
+                        }
+                        None => {
+                            per_item[idx] = Some(Ok(false));
+                        }
+                    }
+                }
+            }
+
+            tx.commit().await?;
+        }
+
+        Ok(per_item
+            .into_iter()
+            .map(|item| item.unwrap_or(Ok(false)))
+            .collect())
+    }
+
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, LedgerError> {
         let rows = sqlx::query(
             r#"

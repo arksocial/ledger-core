@@ -276,6 +276,38 @@ async fn main() -> anyhow::Result<()> {
         .await
         .unwrap_err();
     anyhow::ensure!(matches!(frozen, LedgerError::AccountFrozen(_)));
+    let frozen_mixed = repo
+        .post_transaction(&transaction(
+            format!("balance:frozen-mixed:{short_id}"),
+            vec![
+                entry(a.clone(), -100),
+                entry(a.clone(), 200),
+                entry(b.clone(), -100),
+            ],
+        ))
+        .await
+        .unwrap_err();
+    anyhow::ensure!(
+        matches!(frozen_mixed, LedgerError::AccountFrozen(_)),
+        "frozen account must reject a debit entry even when its journal net is positive"
+    );
+    let frozen_batch_mixed = repo
+        .post_transactions_batch(&[transaction(
+            format!("balance:frozen-batch-mixed:{short_id}"),
+            vec![
+                entry(a.clone(), -100),
+                entry(a.clone(), 200),
+                entry(b.clone(), -100),
+            ],
+        )])
+        .await?;
+    anyhow::ensure!(
+        matches!(
+            frozen_batch_mixed.into_iter().next().unwrap(),
+            Err(LedgerError::AccountFrozen(_))
+        ),
+        "batch must reject a debit entry on a frozen account even when net is positive"
+    );
     let frozen_hold = repo
         .hold_funds(&HoldFundsCmd {
             idempotency_key: format!("balance:frozen-hold:{short_id}"),

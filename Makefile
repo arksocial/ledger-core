@@ -1,4 +1,4 @@
-.PHONY: up stop down reset run test integration-test check fmt clippy recovery-drill
+.PHONY: up stop down reset run test integration-test check fmt fmt-check clippy recovery-drill
 
 # Start PostgreSQL and RabbitMQ and wait until their Compose healthchecks pass.
 up:
@@ -29,6 +29,9 @@ check:
 	cargo check --all-targets
 
 fmt:
+	cargo fmt --all
+
+fmt-check:
 	cargo fmt --all -- --check
 
 clippy:

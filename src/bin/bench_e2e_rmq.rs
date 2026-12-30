@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use lapin::{
-    options::BasicPublishOptions, BasicProperties, Connection, ConnectionProperties,
+    options::{BasicPublishOptions, ConfirmSelectOptions},
+    BasicProperties, Connection, ConnectionProperties,
 };
 use sqlx::{postgres::PgPoolOptions, PgPool};
 
@@ -15,9 +16,9 @@ async fn publish(
     exchange: &str,
     routing_key: &str,
     command: &LedgerCommand,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<lapin::publisher_confirm::PublisherConfirm> {
     let payload = serde_json::to_vec(command)?;
-    channel
+    let confirmation = channel
         .basic_publish(
             exchange,
             routing_key,
@@ -26,7 +27,7 @@ async fn publish(
             BasicProperties::default().with_delivery_mode(2),
         )
         .await?;
-    Ok(())
+    Ok(confirmation)
 }
 
 async fn wait_for_account(pool: &PgPool, account_code: &str) -> anyhow::Result<()> {
@@ -82,6 +83,10 @@ async fn main() -> anyhow::Result<()> {
 
     let conn = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
     let channel = conn.create_channel().await?;
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await?;
+    let mut confirms = Vec::new();
 
     let treasury = format!("cash:treasury:e2e:{short_id}");
     let borrower = format!("user:budi:e2e:{short_id}");
@@ -98,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
         (&interest, true),
         (&principal, true),
     ] {
-        publish(
+        let confirmation = publish(
             &channel,
             &config.exchange_name,
             &config.queue_name,
@@ -109,12 +114,13 @@ async fn main() -> anyhow::Result<()> {
             }),
         )
         .await?;
+        confirms.push(confirmation);
         wait_for_account(&pool, code).await?;
     }
 
     let total_seed = (count as i64) * 350_000;
     let seed_key = format!("seed:e2e:{short_id}");
-    publish(
+    let confirmation = publish(
         &channel,
         &config.exchange_name,
         &config.queue_name,
@@ -137,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
         }),
     )
     .await?;
+    confirms.push(confirmation);
     wait_for_transaction(&pool, &seed_key).await?;
 
     let valid_expires_at = Utc::now() + chrono::Duration::seconds(config.tx_ttl_secs);
@@ -230,7 +237,7 @@ async fn main() -> anyhow::Result<()> {
         };
 
         let payload = serde_json::to_vec(&LedgerCommand::PostTransaction(tx_cmd))?;
-        channel
+        let confirmation = channel
             .basic_publish(
                 &config.exchange_name,
                 &config.queue_name,
@@ -239,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
                 BasicProperties::default().with_delivery_mode(2),
             )
             .await?;
+        confirms.push(confirmation);
     }
 
     let pub_elapsed = start.elapsed().as_secs_f64();
@@ -246,6 +254,20 @@ async fn main() -> anyhow::Result<()> {
         "Published {count} messages in {pub_elapsed:.3}s ({:.1} msg/sec) [run_id={short_id}]",
         (count as f64) / pub_elapsed
     );
+
+    let total_confirms = confirms.len();
+    for confirmation in confirms {
+        let confirmation = confirmation.await?;
+        anyhow::ensure!(
+            confirmation.is_ack(),
+            "publish was not acknowledged by the broker"
+        );
+        anyhow::ensure!(
+            confirmation.take_message().is_none(),
+            "publish was returned as unroutable"
+        );
+    }
+    println!("All {total_confirms} publishes confirmed by the broker");
 
     Ok(())
 }

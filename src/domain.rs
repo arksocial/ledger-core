@@ -527,7 +527,7 @@ pub(crate) fn fx_revaluation_delta(
         .ok_or(LedgerError::Overflow)?;
     if diff == 0 {
         return Err(LedgerError::Validation(
-            "new rate must differ from original rate".into(),
+            "new rate must differ from the current valuation rate".into(),
         ));
     }
     let numerator = (from_amount as i128)

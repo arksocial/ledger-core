@@ -143,6 +143,7 @@ Important variables:
 - `API_ADDR` — loopback-only API bind address, default `127.0.0.1:8080`
 - `API_TOKEN` — bearer token required by every API endpoint; API is disabled when unset
 - `OUTBOX_POLL_MS`, `OUTBOX_BATCH_SIZE` — outbox relay polling and batch bounds
+- `RELAY_PHASE_METRICS` — opt-in relay phase latency summaries; default `false`
 - `MAX_RETRIES`, `RETRY_BACKOFF_MS` — transient retry limit and backoff base
 - `CIRCUIT_BREAKER_THRESHOLD`, `CIRCUIT_BREAKER_RESET_MS` — infrastructure failure protection
 - `WRITER_LEASE_MS`, `WRITER_HEARTBEAT_MS` — database writer lease and renewal interval; heartbeat must be positive and shorter than the lease

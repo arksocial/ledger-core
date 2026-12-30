@@ -215,6 +215,8 @@ During an upgrade, drain old unfenced consumers before starting fenced instances
 
 Transient retries are counted as separate attempts. The top-level `failsafe` object reports `writer_paused` and circuit-breaker state. Metrics contain no command payloads, tokens, or other secrets.
 
+Set `RELAY_PHASE_METRICS=true` to emit process-local relay phase latency summaries every five seconds. The summaries cover outbox fetches, publish calls, publisher-confirmation waits, `mark_outbox_sent` database updates, and polling sleeps. Each phase retains only the latest 4,096 samples and reports count, average, p50, p95, p99, and maximum latency in milliseconds. The flag defaults to `false` and does not log command payloads.
+
 ## Verification
 
 ```bash

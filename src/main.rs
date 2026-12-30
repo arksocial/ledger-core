@@ -46,17 +46,22 @@ async fn main() -> anyhow::Result<()> {
     repo.run_migrations().await?;
     info!("database migrations applied");
     let operational_metrics = Arc::new(OperationalMetrics::default());
-    let circuit_breaker = CircuitBreaker::new(
-        config.circuit_breaker_threshold,
-        Duration::from_millis(config.circuit_breaker_reset_ms),
-    );
+    let new_breaker = || {
+        CircuitBreaker::new(
+            config.circuit_breaker_threshold,
+            Duration::from_millis(config.circuit_breaker_reset_ms),
+        )
+    };
+    let intake_breaker = new_breaker();
+    let relay_breaker = new_breaker();
+    let consumer_breaker = new_breaker();
     let writer_control = WriterControl::default();
     let relay_config = config.clone();
     let relay_repo = repo.clone();
     let relay_control = writer_control.clone();
-    let relay_breaker = circuit_breaker.clone();
+    let relay_task_breaker = relay_breaker.clone();
     tokio::spawn(async move {
-        outbox::run_relay(relay_config, relay_repo, relay_control, relay_breaker).await;
+        outbox::run_relay(relay_config, relay_repo, relay_control, relay_task_breaker).await;
     });
     if config.reconciliation_enabled {
         let reconciliation_repo = repo.clone();
@@ -73,43 +78,37 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(token) = config.api_token.clone() {
-        let api_connection = match lapin::Connection::connect(
+        match lapin::Connection::connect(
             &config.amqp_url,
             lapin::ConnectionProperties::default(),
         )
         .await
         {
-            Ok(connection) => {
-                let connection = Arc::new(connection);
-                match connection.create_channel().await {
-                    Ok(channel) => match queue::setup_topology(&channel, &config).await {
-                        Ok(()) => Some(connection),
-                        Err(err) => {
-                            warn!(error = %err, "API topology initialization failed");
-                            None
-                        }
-                    },
-                    Err(err) => {
-                        warn!(error = %err, "API channel creation failed");
-                        None
+            Ok(connection) => match connection.create_channel().await {
+                Ok(channel) => {
+                    if let Err(err) = queue::setup_topology(&channel, &config).await {
+                        warn!(error = %err, "API topology initialization failed");
                     }
                 }
-            }
+                Err(err) => {
+                    warn!(error = %err, "API channel creation failed");
+                }
+            },
             Err(err) => {
                 warn!(error = %err, "API broker connection unavailable");
-                None
             }
-        };
+        }
         let intake_tx = api::spawn_intake_batcher(
             repo.clone(),
             config.intake_batch_size,
             Duration::from_millis(config.intake_batch_timeout_ms.max(1)),
         );
         let api_context = api::AdminContext {
-            connection: api_connection,
             replay_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics: Arc::clone(&operational_metrics),
-            breaker: circuit_breaker.clone(),
+            intake_breaker: intake_breaker.clone(),
+            relay_breaker: relay_breaker.clone(),
+            consumer_breaker: consumer_breaker.clone(),
             writer_control: writer_control.clone(),
             intake_tx,
             amqp_url: config.amqp_url.clone(),
@@ -135,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
             &config,
             repo.clone(),
             writer_metrics,
-            circuit_breaker,
+            consumer_breaker,
             writer_control,
         ) => res.map_err(Into::into),
         _ = tokio::signal::ctrl_c() => {

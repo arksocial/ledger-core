@@ -11,7 +11,7 @@ API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-w
                                                                   transient failure -> bounded retry
 ```
 
-The engine election is backed by the PostgreSQL `writer_leadership` row. Only the current lease holder consumes commands, and every fenced ledger mutation revalidates ownership while holding the leadership row lock through commit.
+The engine election is backed by the PostgreSQL `writer_leadership` row. Only the current lease holder consumes commands, and every fenced ledger mutation revalidates ownership while holding the leadership row lock through commit. The outbox relay uses a PostgreSQL advisory lock so only one relay instance publishes at a time; additional instances stand by.
 
 ## Core Schema (6 ledger tables + 4 durability/coordination tables)
 
@@ -150,7 +150,7 @@ Regular single and batch posting aggregate repeated account deltas with checked 
 The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1:8080` and must be a loopback address. All endpoints require `Authorization: Bearer <API_TOKEN>`.
 
 - `POST /commands` — durably enqueue a JSON `LedgerCommand` through the transactional outbox; returns `command_id`.
-- `GET /health` — includes writer pause and circuit-breaker state.
+- `GET /health` — includes writer pause and per-domain circuit-breaker state (`intake`, `relay`, `consumer`).
 - `GET /metrics` — queue and DLQ depths, operational command counters, latency, and failsafe state.
 - `POST /failsafe/resume` — confirmed operator resume after reconciliation and broker health checks; requires `{"confirm":true}`.
 - `GET /reports/trial-balance?currency=USD` — read-only account and currency reconciliation report.
@@ -213,7 +213,7 @@ During an upgrade, drain old unfenced consumers before starting fenced instances
 - `error_rate` is `commands_failed / commands_received`, or `0` before any commands are received.
 - `processing_latency` contains `count`, `total_ms`, `average_ms`, and `max_ms`; latency values are milliseconds for completed delivery attempts, including failed attempts.
 
-Transient retries are counted as separate attempts. The top-level `failsafe` object reports `writer_paused` and circuit-breaker state. Metrics contain no command payloads, tokens, or other secrets.
+Transient retries are counted as separate attempts. The top-level `failsafe` object reports `writer_paused` and per-domain circuit-breaker state (`intake`, `relay`, `consumer`). Metrics contain no command payloads, tokens, or other secrets.
 
 Set `RELAY_PHASE_METRICS=true` to emit process-local relay phase latency summaries every five seconds. The summaries cover outbox fetches, publish calls, publisher-confirmation waits, batched outbox status updates, and polling sleeps. Each status-update sample represents one batch. Each phase retains only the latest 4,096 samples and reports count, average, p50, p95, p99, and maximum latency in milliseconds. The flag defaults to `false` and does not log command payloads.
 

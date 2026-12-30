@@ -2,6 +2,8 @@
 
 Status: **design only; implementation is not approved**.
 
+The proposed poison-message and legacy-drain policies are documented in [Sequencing policies addendum](sequencing-policies.md).
+
 ## Why this is required
 
 The relay confirmation pipeline cannot preserve command order during failures by itself. If sequence `N` fails after later messages have been published, those later commands can execute before `N` is retried. A relay lease, ordered publisher confirmations, and contiguous outbox status updates do not solve that execution-order problem.

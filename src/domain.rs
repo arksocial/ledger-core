@@ -45,6 +45,10 @@ pub struct PostTransactionCmd {
 pub struct EntryInput {
     pub account_code: String,
     /// Signed minor units: negative = debit, positive = credit.
+    ///
+    /// Multiple entries may reference the same account. The engine validates
+    /// account constraints against that account's aggregate net movement, but
+    /// preserves every entry and its input order in the immutable journal.
     pub amount: i64,
 }
 

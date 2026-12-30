@@ -74,7 +74,7 @@ For each delivery with sequence `S`:
 
 - **`S < next_sequence`:** acknowledge only after verifying a matching durable terminal outcome and command ID/payload hash. If the outcome is missing, inconsistent, or replay is pending, do not execute or acknowledge it as an ordinary duplicate; route it to the approved operator-resolution path.
 - **`S > next_sequence`:** store the delivery in the reorder buffer without acknowledging it. Do not execute it until all preceding sequences have durable outcomes.
-- **`S == next_sequence`:** execute through the existing command path, or persist a durable sequence-level failure outcome for an invalid payload/header. Commit the ledger outcome, receipt or sequence outcome, and watermark advance atomically before acknowledging or dead-lettering the delivery. Continue with any buffered consecutive sequences in order.
+- **`S == next_sequence`:** first check the durable resolution for `S`. If a pending resolution exists, do not execute automatically; wait for the explicit same-sequence `replay_requested` state or an approved terminal-skip outcome. If replay is requested, verify the command identity and execute through the existing command path. Otherwise execute normally, or persist a durable sequence-level failure outcome for an invalid payload/header. Commit the ledger outcome, receipt or sequence outcome, and watermark advance atomically before acknowledging or dead-lettering the delivery. Continue with any buffered consecutive sequences in order.
 
 The reorder buffer is bounded by both delivery count and approximate bytes. When full, prefer stopping consumption to apply broker backpressure. Any nack/requeue fallback must be bounded and must not cause an immediate redelivery loop; never drop a sequence or grow the buffer without limit.
 
@@ -99,9 +99,9 @@ The existing regular-post consumer batch path may process only consecutive seque
 
 A sequence can remain pending forever if the relay cannot publish it. The design must define a bounded relay retry and durable resolution outcome before allowing the consumer watermark to advance past it. Silently skipping a sequence would risk data loss; waiting forever would create indefinite head-of-line blocking.
 
-The strict-order default is to keep the watermark at the failed sequence until an operator either replays it at that same sequence or approves a terminal skip with any required compensation. A terminal-skip mode may advance the watermark only after a durable, approved terminal outcome is committed; after that point, replaying the skipped command at the old sequence is forbidden. These are separate policies requiring explicit approval, not an automatic skip-and-replay behavior.
+The strict-order default is to keep the watermark at the failed sequence until an operator either completes the [same-sequence administrative replay protocol](sequencing-policies.md#same-sequence-operator-replay-strict-mode-only) or approves a terminal skip with any required compensation. A terminal-skip mode may advance the watermark only after a durable, approved terminal outcome is committed; after that point, replaying the skipped command at the old sequence is forbidden. These are separate policies requiring explicit approval, not an automatic skip-and-replay behavior.
 
-Existing DLQ replay and skipped-outbox replay must not reuse an old sequence after the watermark has advanced. Retaining the original command ID and payload hash is necessary for idempotency but is not sufficient to preserve ordering. A future replay protocol must define its new ordering position, idempotency mapping, and compensation behavior before replay is enabled.
+Existing DLQ replay and skipped-outbox replay must not reuse an old sequence after the watermark has advanced. The only permitted same-sequence replay is the explicit strict-mode protocol above. Retaining the original command ID and payload hash is necessary for idempotency but is not sufficient to preserve ordering. Any other future replay protocol must define its new ordering position, idempotency mapping, and compensation behavior before replay is enabled.
 
 ## Migration and rollout
 
@@ -123,6 +123,7 @@ Add integration and failure-injection coverage for:
 - Missing-sequence resolution, malformed payload/header handling, and failure to persist a sequence outcome.
 - Transient retry, permanent failure/DLQ, timeout, and poison-message resolution.
 - DLQ replay and skipped-command replay rejection until their ordering protocol is approved.
+- Same-sequence operator replay preconditions, fencing, crash recovery, duplicate delivery, and rejection after watermark advancement.
 - Crash before and after the atomic ledger/watermark commit.
 - Writer leader takeover and stale-writer fencing.
 - Reorder-buffer count and byte limits, including backpressure without redelivery spin.

@@ -21,23 +21,35 @@ After the attempt limit or an approved permanent publish failure, the relay must
 
 The outcome must be written through a relay-owned, fenced transaction or an equivalent atomic state transition. A second relay must not be able to overwrite or resolve the same sequence concurrently. If the durable outcome cannot be persisted, the row remains pending and the consumer watermark remains blocked.
 
+A pending resolution suppresses normal relay publication and automatic consumer execution for that sequence. Only the explicit same-sequence operator protocol or an approved terminal-skip decision may resolve it; a late original delivery must not bypass the block.
+
 A best-effort DLQ publication may be attempted, but DLQ publication failure must not cause the retained outbox row or its audit record to be lost. A DLQ message is not a substitute for the durable sequence outcome.
 
 ### Strict-order default and terminal-skip option
 
 **Strict-order default (recommended):** retry exhaustion creates an operator-visible pending resolution and leaves the consumer watermark at the failed sequence. Later commands remain buffered and are not executed. The operator must either:
 
-1. replay the command at that same sequence before the watermark advances, or
+1. replay the command at that same sequence before the watermark advances using the protocol below, or
 2. approve a terminal skip and any required compensation before the watermark advances.
 
 **Terminal-skip option (separate approval required):** if the business explicitly accepts a terminal skip, the consumer may advance the watermark only after the durable approved terminal outcome is committed. The consumer must lock/validate that outcome and advance the watermark atomically with its resolution state. Later commands may then execute. Replaying the skipped command at the old sequence after advancement is forbidden.
 
 There is no automatic skip-and-replay behavior. If strict ordering is required, terminal skip must not be enabled without a separately approved compensation and replay policy.
 
+### Same-sequence operator replay (strict mode only)
+
+This is a separate administrative protocol. It does not enable the existing DLQ replay path or normal `enqueue_command` replay.
+
+1. **Preconditions:** the consumer watermark equals sequence `N`; the durable resolution for `N` is pending; the original command ID and payload hash match; no succeeded or permanent receipt/terminal outcome exists for `N`; and the required writer and relay fencing are valid. Later sequences remain blocked.
+2. **Atomic request:** transition the resolution to `replay_requested` and make the retained outbox row eligible for controlled republishing at sequence `N`. The operation must not allocate a new sequence or change the payload.
+3. **Controlled publication:** publish with mandatory routing and publisher confirmation using `x-ledger-sequence: N`. A crash after publication but before the state update may cause duplicate delivery; receipt and idempotency handling must prevent duplicate ledger effects.
+4. **Consumer completion:** for an operator replay, accept `S == N` only while the resolution is `replay_requested` and the command identity matches. Execute through the normal command path, then commit the ledger outcome, receipt/sequence resolution, and watermark advance atomically. After the watermark advances beyond `N`, same-sequence replay is rejected.
+5. **Failure handling:** if the request or publication fails, leave the watermark at `N` and the resolution pending or `replay_requested` for bounded retry or operator intervention. Do not automatically replay beyond the approved limits.
+
 ### Replay restrictions
 
 - Retaining the original command ID and payload hash is necessary for idempotency but is not sufficient for ordering.
-- Existing DLQ replay and skipped-outbox replay are disabled in sequenced mode until a replay protocol defines a new ordering position and its idempotency mapping.
+- The same-sequence protocol above is the only permitted replay while the watermark remains at `N`. Existing DLQ replay and skipped-outbox replay remain disabled until a separate protocol defines a new ordering position and its idempotency mapping.
 - A replay must never reuse an old sequence after the consumer watermark has advanced.
 - Any future replay protocol must define whether it creates a new sequence, how it relates to the original command ID, and how compensation or out-of-order business effects are handled.
 - Duplicate delivery handling must verify the matching durable outcome and command identity; `S < next_sequence` alone is not sufficient to acknowledge a message.
@@ -77,6 +89,7 @@ Roll forward is preferred. If rollback is necessary, drain sequenced messages an
 - Failure to persist that outcome leaves the row pending and the watermark blocked.
 - Missing sequences are resolved through the durable outcome path; malformed payloads and sequence headers cannot silently advance the watermark.
 - Strict-order mode prevents later execution until operator resolution; terminal-skip mode requires explicit approval and forbids old-sequence replay.
+- Same-sequence operator replay enforces watermark, identity, fencing, crash, and duplicate-delivery checks; it is rejected after the watermark advances.
 - Existing DLQ replay and skipped-command replay are rejected until their ordering protocol is approved.
 - Permanent consumer failures retain durable receipts and the approved DLQ behavior.
 - Migration correctly handles resolved, pending, and inconsistent legacy rows and initializes the watermark without duplicate or omitted execution.
@@ -87,6 +100,6 @@ Roll forward is preferred. If rollback is necessary, drain sequenced messages an
 
 1. Approve the retry limits, durable publish-attempt tracking, and relay fencing.
 2. Select and approve strict-order blocking versus terminal-skip semantics, including operator resolution and compensation.
-3. Approve the DLQ replay and skipped-command replay protocol, or keep replay disabled.
+3. Approve the same-sequence operator replay protocol and either approve a separate DLQ/skipped-command replay protocol or keep those paths disabled.
 4. Approve the queue drain, legacy reconciliation, initial-watermark migration, unsequenced-producer, and rollback policies.
 5. Approve implementation and failure-injection testing only after these policies are accepted.

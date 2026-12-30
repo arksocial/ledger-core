@@ -17,7 +17,7 @@ The engine election is backed by the PostgreSQL `writer_leadership` row. Only th
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)` and payload hash for new records.
-3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with `balance_after` snapshot.
+3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with an ordered, transaction-local `balance_after` snapshot. When a journal references one account more than once, intermediate snapshots follow entry order; account funds constraints are checked against the journal's final net balance, which is the only balance committed.
 4. `fx_rates` — time-stamped exchange rates by base/quote currency, source, and effective time.
 5. `transaction_reversals` — one-to-one mapping between an original transaction and its reversal.
 6. `fund_holds` — idempotent fund reservations with `held` and `released` states and payload hash for new records.

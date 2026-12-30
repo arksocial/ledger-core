@@ -23,7 +23,7 @@ test:
 	cargo test --all-targets
 
 integration-test:
-	./scripts/integration_test.sh
+	bash ./scripts/integration_test.sh
 
 check:
 	cargo check --all-targets

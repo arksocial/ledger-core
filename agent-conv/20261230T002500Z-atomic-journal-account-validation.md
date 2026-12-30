@@ -39,6 +39,7 @@ Added PostgreSQL-backed E2E coverage for:
 - No account-balance mutation on rejected journals.
 - One account version increment per journal despite repeated entries.
 - Frozen-account debit rejection remains per-entry even when the journal's aggregate delta is positive, in both single and batch paths.
+- Batch commands remain sequential: a later command sees an earlier accepted command's final balance and can fail independently.
 
 ### `README.md`
 

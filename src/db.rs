@@ -967,6 +967,16 @@ impl LedgerRepository {
             state.next_balance(code, balance, *delta)?;
             account_states.insert((*code).to_string(), state);
         }
+        // Account-state rules still apply to each supplied journal leg: a frozen
+        // account cannot be debited even if another line offsets that debit.
+        for entry in &cmd.entries {
+            let state = account_states
+                .get(&entry.account_code)
+                .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
+            if state.status == "frozen" && entry.amount < 0 {
+                return Err(LedgerError::AccountFrozen(entry.account_code.clone()));
+            }
+        }
 
         // 3. Insert immutable transaction header.
         let tx_id = Uuid::now_v7();
@@ -1788,6 +1798,14 @@ impl LedgerRepository {
                         expected: currency.clone(),
                         actual: state.currency.clone(),
                     });
+                    break;
+                }
+                if state.status == "closed" {
+                    cmd_err = Some(LedgerError::AccountClosed(entry.account_code.clone()));
+                    break;
+                }
+                if state.status == "frozen" && entry.amount < 0 {
+                    cmd_err = Some(LedgerError::AccountFrozen(entry.account_code.clone()));
                     break;
                 }
                 let delta = net_deltas.entry(entry.account_code.as_str()).or_insert(0);

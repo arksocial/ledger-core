@@ -173,6 +173,28 @@ async fn main() -> anyhow::Result<()> {
         "rejected atomic journal changed account balance"
     );
 
+    let invalid_batch = repo
+        .post_transactions_batch(&[transaction(
+            format!("balance:atomic-invalid-batch:{short_id}"),
+            vec![
+                entry(e.clone(), -100),
+                entry(e.clone(), 25),
+                entry(f.clone(), 75),
+            ],
+        )])
+        .await?;
+    anyhow::ensure!(
+        matches!(
+            invalid_batch.into_iter().next().unwrap(),
+            Err(LedgerError::InsufficientFunds { .. })
+        ),
+        "batch accepted a journal with an invalid final account balance"
+    );
+    anyhow::ensure!(
+        account_state(&pool, &e).await?.0 == 50,
+        "rejected batch journal changed account balance"
+    );
+
     let hold = repo
         .hold_funds(&HoldFundsCmd {
             idempotency_key: format!("balance:hold:{short_id}"),

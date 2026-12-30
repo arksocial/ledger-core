@@ -8,6 +8,7 @@ pub struct Config {
     pub dlq_name: String,
     pub exchange_name: String,
     pub prefetch_count: u16,
+    pub consumer_batch_timeout_ms: u64,
     pub tx_ttl_secs: i64,
     pub api_addr: String,
     pub api_token: Option<String>,
@@ -38,6 +39,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1),
+            consumer_batch_timeout_ms: env_u64("CONSUMER_BATCH_TIMEOUT_MS", 10),
             tx_ttl_secs: env::var("TX_TTL_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())

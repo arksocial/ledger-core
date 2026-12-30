@@ -9,37 +9,39 @@
 In sequenced mode, the consumer watermark can only advance past sequence `N` when `N` has a durable outcome. If the relay cannot publish `N` — broker outage, unroutable message, malformed payload — `N` can remain pending forever:
 
 - **Waiting forever** → indefinite head-of-line blocking: every later command is blocked behind `N`.
-- **Silently skipping** → risk of data loss: a command is accepted by the API (`202`) but never executed, with no auditable outcome.
-
-Neither extreme is acceptable for a ledger engine.
+- **Silently skipping** → data loss without an auditable outcome.
 
 ## Requirements
 
-- **No silent data loss:** a sequence must never be skipped without a durable, auditable outcome.
-- **No indefinite automatic stall:** bounded automatic retry, then explicit operator involvement.
-- **Consistent with the existing failsafe model:** pause + confirmed operator resume, already used for reconciliation drift and circuit breaking.
+- **Bound retries and prevent indefinite head-of-line blocking** (AGENTS.md), while preserving required command ordering.
+- **No silent data loss:** every non-executed command gets a durable, auditable outcome.
 - **Preserve idempotency and exactly-once accounting effects.**
+- **Consistent with existing permanent-failure semantics:** API `202` means *accepted*, not *executed*; failures surface via receipts, DLQ, and metrics.
 
-## Proposed policy (hybrid, operator-in-the-loop)
+## Proposed policy (permanent failure with durable audit)
 
 1. **Bounded automatic retry.** The relay retries publishing `N` with the existing bounded retry/backoff (`MAX_RETRIES`, `RETRY_BACKOFF_MS`). While retrying, the consumer buffers later sequences in the bounded reorder buffer and the watermark stays at `N`.
-2. **Needs-operator state.** After the retry budget is exhausted, the relay marks the outbox row `status = 'needs_operator'`, records the last error, and exposes alert-ready metrics (`needs_operator` depth and oldest age). The consumer does **not** advance the watermark past `N`; later sequences remain buffered (bounded) or are backpressured.
-3. **Operator resolution** through a confirmed endpoint (same confirmation model as `/failsafe/resume`):
-   - `POST /sequences/resolve` with `{"sequence": N, "confirm": true, "action": "republish" | "skip"}`:
-     - **republish:** the operator fixes the cause (broker health, payload); the relay republishes `N` with the same sequence; on confirmed publish the row becomes `sent` and the consumer executes normally.
-     - **skip:** the operator explicitly accepts the loss; the row becomes `skipped` with operator identity and reason; the consumer advances the watermark past `N` and records a durable `skipped` receipt so the skip is auditable. Requires `confirm: true`.
-4. **Recovery.** On restart, the relay reconciles `needs_operator` rows and re-alerts; the watermark never auto-advances past an unresolved sequence.
-5. **Observability.** `needs_operator` depth and oldest-row age are exposed on `/metrics` as alert-ready metrics.
+2. **Permanent failure outcome.** After the retry budget is exhausted, the relay records a durable **permanent-failure receipt** for `N` (with the publish error), routes the message to the **DLQ**, and emits alert-ready metrics (permanent publish-failure count, DLQ depth, oldest age). The outbox row is marked so it is not republished in a loop.
+3. **Watermark advances.** The consumer advances past `N` with the durable failure outcome committed atomically with the watermark update (the same atomicity rule as every other outcome). Later sequences proceed in order — no head-of-line blocking.
+4. **Replay.** DLQ replay follows the existing confirmed replay path and receives a **new sequence** through the router; command-id idempotency ensures the command cannot mutate the ledger twice. Operators reconcile via receipts, DLQ, and metrics — identical to any permanent failure today.
+5. **Recovery.** On restart, the relay and consumer reconcile outbox and DLQ state; no sequence is left pending without a durable outcome.
+
+## Why this fits
+
+- **Identical failure semantics to existing permanently failing commands** (`202` accepted → permanent receipt → DLQ → replayable). No new operator endpoint or state machine.
+- **No silent loss:** receipt + DLQ + metrics make every non-executed command auditable.
+- **No indefinite blocking:** bounded retry, then advance.
+- **Ordering preserved:** later commands execute in sequence order; replays get new sequences.
 
 ## Trade-offs (explicit, for approval)
 
-- **Head-of-line blocking until the operator resolves:** an explicit availability trade-off, the same model the engine already uses for failsafe pause. Later commands wait rather than being silently dropped or executed out of order.
-- **No automatic data loss:** skips require a confirmed operator action with an auditable receipt.
+- A command accepted by the API may end in the DLQ without having executed — the same as existing permanent failures; callers must rely on receipts and metrics, not just `202`.
+- The outcome is **automatic** (no operator confirmation), consistent with existing permanent-failure handling; the audit trail and replay path provide the safety net.
 
 ## Approval gates
 
-1. Approve the `needs_operator` state and the rule that the watermark never auto-advances past an unresolved sequence (no auto-skip).
-2. Approve confirmed skip semantics: auditable, operator-identified, `confirm: true`.
-3. Approve reorder-buffer/backpressure behavior while stalled.
+1. Approve the permanent-failure outcome (receipt + DLQ + metrics) for unpublishable sequences, with watermark advance.
+2. Approve replay-via-new-sequence semantics for DLQ replay.
+3. Approve reorder-buffer/backpressure behavior during the bounded retry window.
 
 If these semantics are not acceptable, the alternative is to keep strict sequential (non-pipelined) relay confirmation, which does not have this problem.

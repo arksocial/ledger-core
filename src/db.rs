@@ -1624,30 +1624,40 @@ impl LedgerRepository {
                 account_states.insert((*code).to_string(), state);
             }
         } else {
-            for code in net_deltas.keys() {
-                let row = sqlx::query(
-                    r#"
-                    SELECT id, currency, balance, allow_negative, held_balance, status
-                    FROM accounts
-                    WHERE code = $1
-                    FOR UPDATE
-                    "#,
-                )
-                .bind(*code)
-                .fetch_optional(&mut **tx)
-                .await?
-                .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
-
+            let codes: Vec<String> = net_deltas.keys().map(|code| code.to_string()).collect();
+            let rows = sqlx::query(
+                r#"
+                SELECT id, code, currency, balance, allow_negative, held_balance, status
+                FROM accounts
+                WHERE code = ANY($1)
+                ORDER BY code
+                FOR UPDATE
+                "#,
+            )
+            .bind(&codes)
+            .fetch_all(&mut **tx)
+            .await?;
+            let mut states: HashMap<String, AccountState> = HashMap::with_capacity(rows.len());
+            for row in rows {
+                let code: String = row.get("code");
                 let acct_currency: String = row.get("currency");
-                let state = AccountState {
-                    id: row.get("id"),
-                    currency: acct_currency.trim().to_string(),
-                    balance: row.get("balance"),
-                    allow_negative: row.get("allow_negative"),
-                    held_balance: row.get("held_balance"),
-                    status: row.get("status"),
-                    dirty_bumps: 0,
-                };
+                states.insert(
+                    code,
+                    AccountState {
+                        id: row.get("id"),
+                        currency: acct_currency.trim().to_string(),
+                        balance: row.get("balance"),
+                        allow_negative: row.get("allow_negative"),
+                        held_balance: row.get("held_balance"),
+                        status: row.get("status"),
+                        dirty_bumps: 0,
+                    },
+                );
+            }
+            for code in net_deltas.keys() {
+                let state = states
+                    .remove(*code)
+                    .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
                 if state.currency != currency {
                     return Err(LedgerError::CurrencyMismatch {
                         account_code: (*code).to_string(),
@@ -1693,6 +1703,10 @@ impl LedgerRepository {
             .iter()
             .map(|(code, state)| (code.clone(), state.balance))
             .collect();
+        let mut entry_tx_ids = Vec::with_capacity(cmd.entries.len());
+        let mut entry_account_ids = Vec::with_capacity(cmd.entries.len());
+        let mut entry_amounts = Vec::with_capacity(cmd.entries.len());
+        let mut entry_balances_after = Vec::with_capacity(cmd.entries.len());
         for entry in &cmd.entries {
             let state = account_states
                 .get(&entry.account_code)
@@ -1703,37 +1717,48 @@ impl LedgerRepository {
             *running = running
                 .checked_add(entry.amount)
                 .ok_or(LedgerError::Overflow)?;
-
-            sqlx::query(
-                r#"
-                INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after)
-                VALUES ($1, $2, $3, $4, $5)
-                "#,
-            )
-            .bind(tx_id)
-            .bind(state.id)
-            .bind(&currency)
-            .bind(entry.amount)
-            .bind(*running)
-            .execute(&mut **tx)
-            .await?;
+            entry_tx_ids.push(tx_id);
+            entry_account_ids.push(state.id);
+            entry_amounts.push(entry.amount);
+            entry_balances_after.push(*running);
         }
+        let entry_currencies = vec![currency.clone(); cmd.entries.len()];
+        sqlx::query(
+            r#"
+            INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after)
+            SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::bigint[], $5::bigint[])
+            "#,
+        )
+        .bind(&entry_tx_ids)
+        .bind(&entry_account_ids)
+        .bind(&entry_currencies)
+        .bind(&entry_amounts)
+        .bind(&entry_balances_after)
+        .execute(&mut **tx)
+        .await?;
 
         // 5. Persist final account balances and bump optimistic version.
+        let mut upd_ids = Vec::with_capacity(account_states.len());
+        let mut upd_balances = Vec::with_capacity(account_states.len());
         for (code, state) in &account_states {
             let final_balance = snapshot_balances
                 .get(code)
                 .copied()
                 .ok_or_else(|| LedgerError::AccountNotFound(code.clone()))?;
+            upd_ids.push(state.id);
+            upd_balances.push(final_balance);
+        }
+        if !upd_ids.is_empty() {
             sqlx::query(
                 r#"
-                UPDATE accounts
-                SET balance = $1, version = version + 1
-                WHERE id = $2
+                UPDATE accounts AS a
+                SET balance = v.balance, version = a.version + 1
+                FROM UNNEST($1::uuid[], $2::bigint[]) AS v(id, balance)
+                WHERE a.id = v.id
                 "#,
             )
-            .bind(final_balance)
-            .bind(state.id)
+            .bind(&upd_ids)
+            .bind(&upd_balances)
             .execute(&mut **tx)
             .await?;
         }

@@ -2,6 +2,8 @@
 
 Status: **blocked design; implementation is not approved**.
 
+The selected follow-up protocol is documented in [Consumer sequencing design](consumer-sequencing-design.md).
+
 ## Implementation blocker discovered during review
 
 A relay lease and ordered confirmation collection are not sufficient for safe pipelining. If confirmation for sequence `N` fails after later messages have been published, those later commands can execute before sequence `N` is retried. Marking only a contiguous confirmed prefix as sent does not prevent that execution-order violation.

@@ -58,8 +58,17 @@ async fn main() -> anyhow::Result<()> {
     let b = format!("user:balance:b:{short_id}");
     let c = format!("user:balance:c:{short_id}");
     let d = format!("user:balance:d:{short_id}");
+    let e = format!("user:balance:e:{short_id}");
+    let f = format!("user:balance:f:{short_id}");
 
-    for (code, allow_negative) in [(&a, false), (&b, true), (&c, false), (&d, true)] {
+    for (code, allow_negative) in [
+        (&a, false),
+        (&b, true),
+        (&c, false),
+        (&d, true),
+        (&e, false),
+        (&f, true),
+    ] {
         repo.create_account(&CreateAccountCmd {
             code: code.clone(),
             currency: "USD".into(),
@@ -73,6 +82,96 @@ async fn main() -> anyhow::Result<()> {
         vec![entry(a.clone(), 1000), entry(b.clone(), -1000)],
     ))
     .await?;
+
+    // Repeated account references are valid within one atomic journal. The
+    // first entry temporarily crosses below zero, but the final net balance is
+    // valid and is the only balance checked against account funds constraints.
+    repo.post_transaction(&transaction(
+        format!("balance:atomic-seed:{short_id}"),
+        vec![entry(e.clone(), 100), entry(f.clone(), -100)],
+    ))
+    .await?;
+    let atomic = repo
+        .post_transaction(&transaction(
+            format!("balance:atomic-single:{short_id}"),
+            vec![
+                entry(e.clone(), -150),
+                entry(e.clone(), 100),
+                entry(f.clone(), 50),
+            ],
+        ))
+        .await?;
+    let single_snapshots: Vec<i64> = sqlx::query_scalar(
+        r#"
+        SELECT e.balance_after
+        FROM entries e
+        JOIN accounts a ON a.id = e.account_id
+        WHERE e.transaction_id = $1 AND a.code = $2
+        ORDER BY e.id
+        "#,
+    )
+    .bind(atomic.transaction_id)
+    .bind(&e)
+    .fetch_all(&pool)
+    .await?;
+    anyhow::ensure!(
+        single_snapshots == vec![-50, 50],
+        "single posting must preserve ordered transaction-local snapshots"
+    );
+    anyhow::ensure!(
+        account_state(&pool, &e).await?.0 == 50,
+        "single posting must persist the final net account balance"
+    );
+
+    let batch = repo
+        .post_transactions_batch(&[transaction(
+            format!("balance:atomic-batch:{short_id}"),
+            vec![
+                entry(e.clone(), -100),
+                entry(e.clone(), 100),
+                entry(f.clone(), 200),
+                entry(f.clone(), -200),
+            ],
+        )])
+        .await?;
+    let batch_posted = batch.into_iter().next().unwrap()?;
+    let batch_snapshots: Vec<i64> = sqlx::query_scalar(
+        r#"
+        SELECT e.balance_after
+        FROM entries e
+        JOIN accounts a ON a.id = e.account_id
+        WHERE e.transaction_id = $1 AND a.code = $2
+        ORDER BY e.id
+        "#,
+    )
+    .bind(batch_posted.transaction_id)
+    .bind(&e)
+    .fetch_all(&pool)
+    .await?;
+    anyhow::ensure!(
+        batch_snapshots == vec![-50, 50],
+        "batch posting must preserve ordered transaction-local snapshots"
+    );
+
+    let invalid_atomic = repo
+        .post_transaction(&transaction(
+            format!("balance:atomic-invalid:{short_id}"),
+            vec![
+                entry(e.clone(), -100),
+                entry(e.clone(), 25),
+                entry(f.clone(), 75),
+            ],
+        ))
+        .await
+        .unwrap_err();
+    anyhow::ensure!(
+        matches!(invalid_atomic, LedgerError::InsufficientFunds { .. }),
+        "atomic journal with invalid final balance must be rejected"
+    );
+    anyhow::ensure!(
+        account_state(&pool, &e).await?.0 == 50,
+        "rejected atomic journal changed account balance"
+    );
 
     let hold = repo
         .hold_funds(&HoldFundsCmd {

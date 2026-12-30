@@ -43,6 +43,62 @@ struct AccountState {
     dirty_bumps: i64,
 }
 
+type TransactionCacheEntry = (Uuid, Option<Uuid>);
+type TransactionCacheCheckpoint = (String, Option<TransactionCacheEntry>);
+
+struct BatchReadCache {
+    accounts: HashMap<String, AccountState>,
+    transactions: HashMap<String, TransactionCacheEntry>,
+}
+
+struct BatchCacheCheckpoint {
+    accounts: Vec<(String, Option<AccountState>)>,
+    transaction: Option<TransactionCacheCheckpoint>,
+}
+
+impl BatchReadCache {
+    fn checkpoint(&self, command: &LedgerCommand) -> BatchCacheCheckpoint {
+        let mut accounts = Vec::new();
+        let mut transaction = None;
+        if let LedgerCommand::PostTransaction(cmd) = command {
+            let codes: BTreeSet<String> = cmd
+                .entries
+                .iter()
+                .map(|entry| entry.account_code.clone())
+                .collect();
+            for code in codes {
+                let state = self.accounts.get(&code).cloned();
+                accounts.push((code, state));
+            }
+            transaction = Some((
+                cmd.idempotency_key.clone(),
+                self.transactions.get(&cmd.idempotency_key).copied(),
+            ));
+        }
+        BatchCacheCheckpoint {
+            accounts,
+            transaction,
+        }
+    }
+
+    fn restore(&mut self, checkpoint: BatchCacheCheckpoint) {
+        for (code, state) in checkpoint.accounts {
+            if let Some(state) = state {
+                self.accounts.insert(code, state);
+            } else {
+                self.accounts.remove(&code);
+            }
+        }
+        if let Some((key, transaction)) = checkpoint.transaction {
+            if let Some(transaction) = transaction {
+                self.transactions.insert(key, transaction);
+            } else {
+                self.transactions.remove(&key);
+            }
+        }
+    }
+}
+
 impl AccountState {
     fn validate_entry_status(&self, account_code: &str, delta: i64) -> Result<(), LedgerError> {
         if self.status == "closed" {
@@ -593,25 +649,77 @@ impl LedgerRepository {
         parsed_commands: &[ParsedCommand],
     ) -> Result<Vec<Result<CommandExecution, LedgerError>>, LedgerError> {
         let mut account_codes = BTreeSet::new();
+        let mut idempotency_keys = Vec::with_capacity(parsed_commands.len());
         for parsed in parsed_commands {
             let LedgerCommand::PostTransaction(cmd) = &parsed.envelope.command else {
                 return Err(LedgerError::Validation(
                     "consumer batches only support regular post transactions".into(),
                 ));
             };
+            idempotency_keys.push(cmd.idempotency_key.clone());
             account_codes.extend(cmd.entries.iter().map(|entry| entry.account_code.clone()));
         }
-        if !account_codes.is_empty() {
-            let codes: Vec<String> = account_codes.into_iter().collect();
-            sqlx::query("SELECT code FROM accounts WHERE code = ANY($1) ORDER BY code FOR UPDATE")
-                .bind(&codes)
-                .fetch_all(&mut **tx)
-                .await?;
+
+        let codes: Vec<String> = account_codes.into_iter().collect();
+        let account_rows = if codes.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, code, currency, balance, allow_negative, held_balance, status
+                FROM accounts
+                WHERE code = ANY($1)
+                ORDER BY code
+                FOR UPDATE
+                "#,
+            )
+            .bind(&codes)
+            .fetch_all(&mut **tx)
+            .await?
+        };
+        let mut accounts = HashMap::with_capacity(account_rows.len());
+        for row in account_rows {
+            let code: String = row.get("code");
+            let currency: String = row.get("currency");
+            accounts.insert(
+                code,
+                AccountState {
+                    id: row.get("id"),
+                    currency: currency.trim().to_string(),
+                    balance: row.get("balance"),
+                    allow_negative: row.get("allow_negative"),
+                    held_balance: row.get("held_balance"),
+                    status: row.get("status"),
+                    dirty_bumps: 0,
+                },
+            );
         }
+
+        let transaction_rows = if idempotency_keys.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query(
+                "SELECT idempotency_key, id, payload_hash FROM transactions WHERE idempotency_key = ANY($1)",
+            )
+            .bind(&idempotency_keys)
+            .fetch_all(&mut **tx)
+            .await?
+        };
+        let mut transactions = HashMap::with_capacity(transaction_rows.len());
+        for row in transaction_rows {
+            let key: String = row.get("idempotency_key");
+            let id: Uuid = row.get("id");
+            let payload_hash: Option<Uuid> = row.get("payload_hash");
+            transactions.insert(key, (id, payload_hash));
+        }
+        let mut cache = BatchReadCache {
+            accounts,
+            transactions,
+        };
 
         let mut results = Vec::with_capacity(parsed_commands.len());
         for parsed in parsed_commands {
-            match self.execute_command_in_tx(tx, parsed).await {
+            match self.execute_command_in_tx(tx, parsed, &mut cache).await {
                 Ok(execution) => results.push(Ok(execution)),
                 Err(err) if err.is_permanent() => results.push(Err(err)),
                 Err(err) => return Err(err),
@@ -624,8 +732,10 @@ impl LedgerRepository {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         parsed: &ParsedCommand,
+        cache: &mut BatchReadCache,
     ) -> Result<CommandExecution, LedgerError> {
         let envelope = &parsed.envelope;
+        let cache_checkpoint = cache.checkpoint(&envelope.command);
         let existing = sqlx::query(
             r#"
             SELECT status, payload_hash, result, error
@@ -688,7 +798,14 @@ impl LedgerRepository {
             .execute(&mut **tx)
             .await?;
 
-        match self.execute_command_tx(tx, &envelope.command).await {
+        let result = match &envelope.command {
+            LedgerCommand::PostTransaction(cmd) => self
+                .post_transaction_tx_with_context(tx, cmd, cache)
+                .await
+                .map(CommandOutcome::Posted),
+            _ => self.execute_command_tx(tx, &envelope.command).await,
+        };
+        match result {
             Ok(outcome) => {
                 let replayed =
                     matches!(&outcome, CommandOutcome::Posted(posted) if posted.replayed);
@@ -718,12 +835,14 @@ impl LedgerRepository {
                 match finalized {
                     Ok(()) => Ok(CommandExecution { outcome, replayed }),
                     Err(err) => {
+                        cache.restore(cache_checkpoint);
                         self.handle_command_error_in_tx(tx, envelope.command_id, err)
                             .await
                     }
                 }
             }
             Err(err) => {
+                cache.restore(cache_checkpoint);
                 self.handle_command_error_in_tx(tx, envelope.command_id, err)
                     .await
             }
@@ -1111,21 +1230,46 @@ impl LedgerRepository {
         tx: &mut Transaction<'_, Postgres>,
         cmd: &PostTransactionCmd,
     ) -> Result<PostedTransaction, LedgerError> {
+        self.post_transaction_tx_inner(tx, cmd, None).await
+    }
+
+    async fn post_transaction_tx_with_context(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &PostTransactionCmd,
+        cache: &mut BatchReadCache,
+    ) -> Result<PostedTransaction, LedgerError> {
+        self.post_transaction_tx_inner(tx, cmd, Some(cache)).await
+    }
+
+    async fn post_transaction_tx_inner(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cmd: &PostTransactionCmd,
+        mut cache: Option<&mut BatchReadCache>,
+    ) -> Result<PostedTransaction, LedgerError> {
         cmd.validate()?;
         let currency = cmd.currency.to_ascii_uppercase();
         let payload_hash = idempotency_hash("post_transaction", cmd)?;
 
         // 1. Idempotency check: if we already processed this key, return the existing tx.
-        if let Some(row) = sqlx::query(
-            "SELECT id, payload_hash FROM transactions WHERE idempotency_key = $1",
-        )
-        .bind(&cmd.idempotency_key)
-        .fetch_optional(&mut **tx)
-        .await?
-        {
-            let existing_hash: Option<Uuid> = row.get("payload_hash");
+        let existing = if let Some(cache) = cache.as_deref_mut() {
+            cache.transactions.get(&cmd.idempotency_key).copied()
+        } else {
+            let row = sqlx::query(
+                "SELECT id, payload_hash FROM transactions WHERE idempotency_key = $1",
+            )
+            .bind(&cmd.idempotency_key)
+            .fetch_optional(&mut **tx)
+            .await?;
+            row.map(|row| {
+                let id: Uuid = row.get("id");
+                let payload_hash: Option<Uuid> = row.get("payload_hash");
+                (id, payload_hash)
+            })
+        };
+        if let Some((existing_id, existing_hash)) = existing {
             ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
-            let existing_id: Uuid = row.get("id");
             return Ok(PostedTransaction {
                 transaction_id: existing_id,
                 idempotency_key: cmd.idempotency_key.clone(),
@@ -1142,38 +1286,56 @@ impl LedgerRepository {
         }
 
         let mut account_states: BTreeMap<String, AccountState> = BTreeMap::new();
-        for code in net_deltas.keys() {
-            let row = sqlx::query(
-                r#"
-                SELECT id, currency, balance, allow_negative, held_balance, status
-                FROM accounts
-                WHERE code = $1
-                FOR UPDATE
-                "#,
-            )
-            .bind(*code)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
-
-            let acct_currency: String = row.get("currency");
-            let state = AccountState {
-                id: row.get("id"),
-                currency: acct_currency.trim().to_string(),
-                balance: row.get("balance"),
-                allow_negative: row.get("allow_negative"),
-                held_balance: row.get("held_balance"),
-                status: row.get("status"),
-                dirty_bumps: 0,
-            };
-            if state.currency != currency {
-                return Err(LedgerError::CurrencyMismatch {
-                    account_code: (*code).to_string(),
-                    expected: currency.clone(),
-                    actual: state.currency.clone(),
-                });
+        if let Some(cache) = cache.as_deref_mut() {
+            for code in net_deltas.keys() {
+                let state = cache
+                    .accounts
+                    .get(*code)
+                    .cloned()
+                    .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
+                if state.currency != currency {
+                    return Err(LedgerError::CurrencyMismatch {
+                        account_code: (*code).to_string(),
+                        expected: currency.clone(),
+                        actual: state.currency.clone(),
+                    });
+                }
+                account_states.insert((*code).to_string(), state);
             }
-            account_states.insert((*code).to_string(), state);
+        } else {
+            for code in net_deltas.keys() {
+                let row = sqlx::query(
+                    r#"
+                    SELECT id, currency, balance, allow_negative, held_balance, status
+                    FROM accounts
+                    WHERE code = $1
+                    FOR UPDATE
+                    "#,
+                )
+                .bind(*code)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
+
+                let acct_currency: String = row.get("currency");
+                let state = AccountState {
+                    id: row.get("id"),
+                    currency: acct_currency.trim().to_string(),
+                    balance: row.get("balance"),
+                    allow_negative: row.get("allow_negative"),
+                    held_balance: row.get("held_balance"),
+                    status: row.get("status"),
+                    dirty_bumps: 0,
+                };
+                if state.currency != currency {
+                    return Err(LedgerError::CurrencyMismatch {
+                        account_code: (*code).to_string(),
+                        expected: currency.clone(),
+                        actual: state.currency.clone(),
+                    });
+                }
+                account_states.insert((*code).to_string(), state);
+            }
         }
 
         for entry in &cmd.entries {
@@ -1253,6 +1415,25 @@ impl LedgerRepository {
             .bind(state.id)
             .execute(&mut **tx)
             .await?;
+        }
+
+        if let Some(cache) = cache {
+            for (code, state) in &account_states {
+                let final_balance = snapshot_balances
+                    .get(code)
+                    .copied()
+                    .ok_or_else(|| LedgerError::AccountNotFound(code.clone()))?;
+                let mut updated = state.clone();
+                updated.balance = final_balance;
+                updated.dirty_bumps = updated
+                    .dirty_bumps
+                    .checked_add(1)
+                    .ok_or(LedgerError::Overflow)?;
+                cache.accounts.insert(code.clone(), updated);
+            }
+            cache
+                .transactions
+                .insert(cmd.idempotency_key.clone(), (tx_id, Some(payload_hash)));
         }
 
         Ok(PostedTransaction {

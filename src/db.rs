@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -372,6 +372,19 @@ impl LedgerRepository {
         Ok(())
     }
 
+    pub async fn mark_outbox_sent_batch(&self, command_ids: &[Uuid]) -> Result<(), LedgerError> {
+        if command_ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE command_outbox SET status = 'sent', sent_at = NOW() WHERE command_id = ANY($1)",
+        )
+        .bind(command_ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn command_attempt_count(&self, command_id: Uuid) -> Result<u32, LedgerError> {
         let row = sqlx::query("SELECT attempt_count FROM command_attempts WHERE command_id = $1")
             .bind(command_id)
@@ -558,6 +571,195 @@ impl LedgerRepository {
                 }
             }
         }
+    }
+
+    pub async fn execute_post_transaction_batch(
+        &self,
+        parsed_commands: &[ParsedCommand],
+    ) -> Result<Vec<Result<CommandExecution, LedgerError>>, LedgerError> {
+        if parsed_commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.begin_write_tx().await?;
+        let result = self
+            .execute_post_transaction_batch_tx(&mut tx, parsed_commands)
+            .await;
+        self.finish_write_transaction(tx, result).await
+    }
+
+    async fn execute_post_transaction_batch_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        parsed_commands: &[ParsedCommand],
+    ) -> Result<Vec<Result<CommandExecution, LedgerError>>, LedgerError> {
+        let mut account_codes = BTreeSet::new();
+        for parsed in parsed_commands {
+            let LedgerCommand::PostTransaction(cmd) = &parsed.envelope.command else {
+                return Err(LedgerError::Validation(
+                    "consumer batches only support regular post transactions".into(),
+                ));
+            };
+            account_codes.extend(cmd.entries.iter().map(|entry| entry.account_code.clone()));
+        }
+        if !account_codes.is_empty() {
+            let codes: Vec<String> = account_codes.into_iter().collect();
+            sqlx::query("SELECT code FROM accounts WHERE code = ANY($1) ORDER BY code FOR UPDATE")
+                .bind(&codes)
+                .fetch_all(&mut **tx)
+                .await?;
+        }
+
+        let mut results = Vec::with_capacity(parsed_commands.len());
+        for parsed in parsed_commands {
+            match self.execute_command_in_tx(tx, parsed).await {
+                Ok(execution) => results.push(Ok(execution)),
+                Err(err) if err.is_permanent() => results.push(Err(err)),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(results)
+    }
+
+    async fn execute_command_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        parsed: &ParsedCommand,
+    ) -> Result<CommandExecution, LedgerError> {
+        let envelope = &parsed.envelope;
+        let existing = sqlx::query(
+            r#"
+            SELECT status, payload_hash, result, error
+            FROM command_receipts
+            WHERE command_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(envelope.command_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        if let Some(row) = existing {
+            let existing_hash: Uuid = row.get("payload_hash");
+            if existing_hash != parsed.payload_hash {
+                return Err(LedgerError::Validation(
+                    "command ID is already associated with a different payload".into(),
+                ));
+            }
+            let status: String = row.get("status");
+            match status.as_str() {
+                "succeeded" => {
+                    let result: serde_json::Value = row.get("result");
+                    let outcome: CommandOutcome = serde_json::from_value(result)?;
+                    return Ok(CommandExecution {
+                        outcome,
+                        replayed: true,
+                    });
+                }
+                "failed_permanent" if !parsed.replay => {
+                    let error: String = row.get("error");
+                    return Err(LedgerError::Validation(error));
+                }
+                "failed_permanent" => {
+                    sqlx::query("DELETE FROM command_receipts WHERE command_id = $1")
+                        .bind(envelope.command_id)
+                        .execute(&mut **tx)
+                        .await?;
+                }
+                _ => {
+                    return Err(LedgerError::Transient(
+                        "command receipt is still processing".into(),
+                    ));
+                }
+            }
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO command_receipts (command_id, command_type, payload_hash, status)
+            VALUES ($1, $2, $3, 'processing')
+            "#,
+        )
+        .bind(envelope.command_id)
+        .bind(command_type(&envelope.command))
+        .bind(parsed.payload_hash)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("SAVEPOINT ledger_command")
+            .execute(&mut **tx)
+            .await?;
+
+        match self.execute_command_tx(tx, &envelope.command).await {
+            Ok(outcome) => {
+                let replayed =
+                    matches!(&outcome, CommandOutcome::Posted(posted) if posted.replayed);
+                let finalized = async {
+                    let result_value = serde_json::to_value(&outcome)?;
+                    sqlx::query(
+                        r#"
+                        UPDATE command_receipts
+                        SET status = 'succeeded', result = $1, error = NULL, updated_at = NOW()
+                        WHERE command_id = $2
+                        "#,
+                    )
+                    .bind(result_value)
+                    .bind(envelope.command_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+                        .bind(envelope.command_id)
+                        .execute(&mut **tx)
+                        .await?;
+                    sqlx::query("RELEASE SAVEPOINT ledger_command")
+                        .execute(&mut **tx)
+                        .await?;
+                    Ok::<(), LedgerError>(())
+                }
+                .await;
+                match finalized {
+                    Ok(()) => Ok(CommandExecution { outcome, replayed }),
+                    Err(err) => {
+                        self.handle_command_error_in_tx(tx, envelope.command_id, err)
+                            .await
+                    }
+                }
+            }
+            Err(err) => {
+                self.handle_command_error_in_tx(tx, envelope.command_id, err)
+                    .await
+            }
+        }
+    }
+
+    async fn handle_command_error_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        command_id: Uuid,
+        err: LedgerError,
+    ) -> Result<CommandExecution, LedgerError> {
+        sqlx::query("ROLLBACK TO SAVEPOINT ledger_command")
+            .execute(&mut **tx)
+            .await?;
+        if err.is_permanent() {
+            sqlx::query(
+                r#"
+                UPDATE command_receipts
+                SET status = 'failed_permanent', error = $1, updated_at = NOW()
+                WHERE command_id = $2
+                "#,
+            )
+            .bind(err.to_string())
+            .bind(command_id)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("DELETE FROM command_attempts WHERE command_id = $1")
+                .bind(command_id)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT ledger_command")
+                .execute(&mut **tx)
+                .await?;
+        }
+        Err(err)
     }
 
     async fn execute_command_tx(

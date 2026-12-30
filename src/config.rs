@@ -8,11 +8,13 @@ pub struct Config {
     pub dlq_name: String,
     pub exchange_name: String,
     pub prefetch_count: u16,
+    pub consumer_batch_timeout_ms: u64,
     pub tx_ttl_secs: i64,
     pub api_addr: String,
     pub api_token: Option<String>,
     pub outbox_poll_ms: u64,
     pub outbox_batch_size: usize,
+    pub relay_phase_metrics: bool,
     pub max_retries: u32,
     pub retry_backoff_ms: u64,
     pub circuit_breaker_threshold: u32,
@@ -38,6 +40,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1),
+            consumer_batch_timeout_ms: env_u64("CONSUMER_BATCH_TIMEOUT_MS", 10),
             tx_ttl_secs: env::var("TX_TTL_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -46,6 +49,7 @@ impl Config {
             api_token: env::var("API_TOKEN").ok().filter(|v| !v.is_empty()),
             outbox_poll_ms: env_u64("OUTBOX_POLL_MS", 100),
             outbox_batch_size: env_usize("OUTBOX_BATCH_SIZE", 100),
+            relay_phase_metrics: env_bool("RELAY_PHASE_METRICS", false),
             max_retries: env_u32("MAX_RETRIES", 5),
             retry_backoff_ms: env_u64("RETRY_BACKOFF_MS", 100),
             circuit_breaker_threshold: env_u32("CIRCUIT_BREAKER_THRESHOLD", 5),

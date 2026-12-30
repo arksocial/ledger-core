@@ -13,11 +13,12 @@ API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> Postgr
 ```
 
 - The engine runs database migrations at startup.
-- The default RabbitMQ prefetch is `1`, preserving strict sequential processing.
+- The default RabbitMQ prefetch is `1`, preserving strict sequential processing. When prefetch is greater than `1`, the consumer can collect up to `min(prefetch, 1000)` consecutive regular `post_transaction` deliveries within `CONSUMER_BATCH_TIMEOUT_MS` (default `10` ms) and commit them in one outer database transaction.
 - The singleton `writer_leadership` row elects one lease holder across processes. Fenced write transactions revalidate that owner and lease when they start and again immediately before commit while holding the row lock; takeovers advance the fencing token.
 - `LedgerRepository::new` enables fencing by default. `new_unfenced` is reserved for isolated tests and benchmarks and bypasses leader election; it is not a production writer mode. Drain old unfenced consumers before upgrading, and keep isolated unfenced workloads on a separate database with no active engine.
-- Durable consumer deliveries execute one command per database transaction with receipt tracking.
-- The repository batch API remains available for benchmarks and direct callers; it is not required by the durable consumer path.
+- Single and mixed-command deliveries execute one command per database transaction with receipt tracking. Regular-post batches retain per-command savepoints, receipts, idempotency checks, and ordered results inside the outer batch transaction.
+- The repository batch API remains available for benchmarks and direct callers. The durable consumer uses its bounded regular-post batch executor when batching is enabled.
+- The relay keeps sequential confirmed publishes and batches outbox status updates up to the existing fetch bound. A crash before the flush leaves rows pending for idempotent republishing; delivery remains at-least-once.
 
 ## Supported Commands
 
@@ -97,7 +98,7 @@ Important invariants:
 - Transient database and infrastructure errors use persistent retry counts, exponential backoff, and bounded requeue attempts before DLQ routing.
 - Invalid JSON messages are sent to the DLQ.
 - Writer leadership loss requeues the current delivery and returns the consumer to election; an expired owner cannot mutate ledger or retry state without explicitly reacquiring leadership.
-- The direct repository batch API isolates invalid commands without rolling back valid commands; the durable consumer uses atomic per-command execution.
+- The direct repository batch API and the durable regular-post batch path isolate permanent command failures without rolling back valid commands. A transient batch failure rolls back the outer transaction and falls back to the existing single-command retry flow.
 
 ## Observability and DLQ administration
 
@@ -136,12 +137,14 @@ Important variables:
 - `LEDGER_QUEUE`
 - `LEDGER_DLQ`
 - `LEDGER_EXCHANGE`
-- `AMQP_PREFETCH`
+- `AMQP_PREFETCH` — RabbitMQ unacked-delivery bound and maximum consumer batch size (capped at `1000`)
+- `CONSUMER_BATCH_TIMEOUT_MS` — maximum time to collect additional regular-post deliveries for a consumer batch; default `10`
 - `TX_TTL_SECS` — used by benchmark workloads to create expiring commands
 - `RUST_LOG`
 - `API_ADDR` — loopback-only API bind address, default `127.0.0.1:8080`
 - `API_TOKEN` — bearer token required by every API endpoint; API is disabled when unset
 - `OUTBOX_POLL_MS`, `OUTBOX_BATCH_SIZE` — outbox relay polling and batch bounds
+- `RELAY_PHASE_METRICS` — opt-in relay phase latency summaries; default `false`
 - `MAX_RETRIES`, `RETRY_BACKOFF_MS` — transient retry limit and backoff base
 - `CIRCUIT_BREAKER_THRESHOLD`, `CIRCUIT_BREAKER_RESET_MS` — infrastructure failure protection
 - `WRITER_LEASE_MS`, `WRITER_HEARTBEAT_MS` — database writer lease and renewal interval; heartbeat must be positive and shorter than the lease
@@ -156,7 +159,7 @@ Important variables:
 - `src/domain.rs` — command types, validation, FX expansion, and unit tests
 - `src/commands.rs` — durable command envelopes, identity hashing, and outcome types
 - `src/db.rs` — PostgreSQL repository, leadership/fencing, transaction-scoped command execution, outbox, receipts, and retries
-- `src/queue.rs` — RabbitMQ topology, election loop, reconnecting fenced writer, retry, and circuit-breaker flow
+- `src/queue.rs` — RabbitMQ topology, election loop, bounded consumer batching, reconnecting fenced writer, retry, and circuit-breaker flow
 - `src/outbox.rs` — confirmed transactional-outbox relay
 - `src/resilience.rs` — circuit breaker and writer pause controls
 - `src/reconciliation.rs` — scheduled drift checks and writer pause
@@ -179,6 +182,7 @@ Important variables:
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
 - `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.
+- `outbox_relay_e2e_test` — verifies crash recovery before batched outbox status flushing, duplicate publication, and idempotent ledger execution.
 - `idempotency_e2e_test` — verifies account-configuration conflicts and payload binding for regular, batch, hold, FX, revaluation, and reversal commands.
 - `atomic_journal_e2e_test` — verifies final-net validation for repeated accounts, ordered snapshots, invalid-final rollback, sequential batches, frozen-entry checks, version increments, and overflow isolation.
 - `writer_fencing_e2e_test` — verifies leader election, lease expiry, stale-writer fencing, token growth, release/reacquisition, and simultaneous startup.

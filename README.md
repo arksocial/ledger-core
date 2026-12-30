@@ -189,11 +189,13 @@ Replay uses isolated admin channels, serialized replay requests, mandatory routi
 }
 ```
 
-The API stores the envelope in `command_outbox` before returning `202`. The relay publishes with broker confirmation and mandatory routing, then marks the row `sent`. A crash after publish can cause a duplicate delivery, but the command ID and payload hash make processing idempotent. Reusing an ID with a different payload is rejected. Ordinary duplicate requests return the original receipt; a confirmed DLQ replay adds `x-ledger-replay: true` so a permanently failed command can be retried after correcting its cause.
+The API stores the envelope in `command_outbox` before returning `202`. The relay publishes sequentially with broker confirmation and mandatory routing, collects confirmed command IDs, and marks them `sent` in one bounded batch (up to the existing outbox fetch limit, capped at `1,000`), flushing on batch completion, pause, or error. A crash after publish but before that flush can cause duplicate deliveries for the unmarked batch; the command ID and payload hash make processing idempotent. Delivery remains at-least-once. Reusing an ID with a different payload is rejected. Ordinary duplicate requests return the original receipt; a confirmed DLQ replay adds `x-ledger-replay: true` so a permanently failed command can be retried after correcting its cause.
 
 New transaction and hold records also bind their domain idempotency keys to payload hashes. Reusing one of those keys with a different payload is rejected. Legacy rows without a stored hash retain their previous replay behavior.
 
 The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Business validation outcomes do not reset infrastructure breaker health. Reconciliation query or report errors also pause the writer. While the writer is paused or the circuit is open, `POST /commands` returns `503` and the outbox relay stops publishing to provide backpressure. The confirmed `/failsafe/resume` endpoint performs a fresh reconciliation with a 30-second timeout and a bounded broker health check, and resumes only when both are clean.
+
+When `AMQP_PREFETCH` is greater than `1`, the consumer can collect up to `min(prefetch, 1000)` consecutive regular `post_transaction` deliveries within `CONSUMER_BATCH_TIMEOUT_MS` (default `10` ms) and commit them in one outer PostgreSQL transaction. Each command retains its own savepoint, receipt, idempotency check, and ordered result. Mixed command types and single-delivery batches use the existing per-command path. A transient batch failure rolls back the outer transaction and falls back to the existing single-command retry flow; no delivery is acknowledged before its durable outcome is known.
 
 Writer leadership uses a database lease rather than a process-local consumer flag. The leader renews its lease while idle and before command processing; contenders do not consume until they win election. Each fenced ledger or retry-metadata transaction locks the singleton leadership row, requires the same owner with an unexpired lease when the transaction starts, and checks ownership and lease again immediately before commit while retaining the lock. An expired owner must explicitly re-enter election, and each takeover advances `fence_token`, so a stale writer cannot commit after another owner takes over. API outbox intake and relay status updates remain available independently of writer leadership. Failsafe pause state and multi-relay coordination remain separate follow-ups.
 
@@ -212,6 +214,8 @@ During an upgrade, drain old unfenced consumers before starting fenced instances
 - `processing_latency` contains `count`, `total_ms`, `average_ms`, and `max_ms`; latency values are milliseconds for completed delivery attempts, including failed attempts.
 
 Transient retries are counted as separate attempts. The top-level `failsafe` object reports `writer_paused` and circuit-breaker state. Metrics contain no command payloads, tokens, or other secrets.
+
+Set `RELAY_PHASE_METRICS=true` to emit process-local relay phase latency summaries every five seconds. The summaries cover outbox fetches, publish calls, publisher-confirmation waits, batched outbox status updates, and polling sleeps. Each status-update sample represents one batch. Each phase retains only the latest 4,096 samples and reports count, average, p50, p95, p99, and maximum latency in milliseconds. The flag defaults to `false` and does not log command payloads.
 
 ## Verification
 
@@ -268,6 +272,14 @@ cargo run --bin failsafe_e2e_test
 
 It verifies outbox deduplication, receipt replay, permanent-failure receipts, retry persistence, and reconciliation pause/resume.
 
+With PostgreSQL and RabbitMQ running, execute the outbox relay integration test:
+
+```bash
+cargo run --bin outbox_relay_e2e_test
+```
+
+It verifies confirmed-publish crash recovery before a batched status flush, batched `sent_at` updates, duplicate publication, and idempotent ledger execution.
+
 With PostgreSQL running, execute the idempotency integration test:
 
 ```bash
@@ -283,6 +295,14 @@ cargo run --bin atomic_journal_e2e_test
 ```
 
 It verifies final-net validation for repeated accounts in single and batch posting, ordered snapshots, invalid-final rollback, sequential batch state, frozen-entry checks, version increments, and batch overflow isolation.
+
+With PostgreSQL running, execute the consumer batch integration test:
+
+```bash
+cargo run --bin consumer_batch_e2e_test
+```
+
+It verifies ordered batch execution, per-command permanent-failure isolation, shared batch transaction receipts, replay and idempotency-key misuse, transient rollback, expired-writer fencing, account-version increments, and the regular-post batch scope guard.
 
 With PostgreSQL running and no other active writer, execute the writer-fencing integration test:
 

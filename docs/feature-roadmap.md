@@ -6,6 +6,14 @@
 
 Loan origination, interest calculation, repayment schedules, collateral, and other bank-specific workflows are outside this repository's scope. `bench_loans` is only a transaction benchmark and is not a loan feature.
 
+## Product Boundary
+
+Ledger-core owns low-level financial correctness: balanced journal posting, account and currency validation, atomic balance mutation, idempotency, immutable history, holds, reversals, durable processing, and writer fencing.
+
+Bank-specific business flows and accounting policy remain outside the mandatory engine contract. Existing `post_fx_transaction` and `revalue_fx_transaction` commands are retained as optional convenience/reference workflows. They must not be treated as universal requirements for every bank, jurisdiction, product, or accounting framework. The underlying generic posting primitives remain the authoritative mechanism for recording balanced financial effects.
+
+Future FX work should prioritize reusable primitives and correctness guarantees, not expanding a single prescribed revaluation lifecycle or clearing-account naming convention.
+
 ## Current Workflow Managers
 
 | Manager | Responsibility | Current capabilities |
@@ -17,7 +25,7 @@ Loan origination, interest calculation, repayment schedules, collateral, and oth
 | Recovery manager | Prove local recovery | Guarded backup/restore drill and recovery runbook |
 | Ledger repository | Persist atomic double-entry transactions | Idempotency, deterministic locking, constraints, and immutable entries |
 | Balance manager | Manage ledger and available balances | Holds, releases, available balance, and account states |
-| FX manager | Manage currency conversion | Rates, clearing accounts, FX posting, revaluation, and P&L |
+| FX convenience workflows | Provide optional reference operations | Current FX commands demonstrate conversion/revaluation using clearing accounts; they are not mandatory accounting policy or the only way to compose journals |
 | Observability manager | Expose operational health | Queue/DLQ depths, command counters, latency, error rate, and confirmed DLQ replay |
 | Report manager | Provide read-only reconciliation | Trial-balance and drift reporting implemented in phase 1 |
 | Scaling manager | Distribute write capacity safely | Phase 4 design drafted; implementation requires approval |

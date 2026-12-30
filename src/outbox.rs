@@ -194,7 +194,7 @@ async fn publish_without_confirm(
     record: &OutboxRecord,
     phase_metrics: &mut RelayPhaseMetrics,
 ) -> anyhow::Result<lapin::publisher_confirm::PublisherConfirm> {
-    let payload = serde_json::to_vec(&record.payload)?;
+    let payload = record.payload.as_bytes();
     let publish_started = phase_metrics.start();
     let publish_result = channel
         .basic_publish(
@@ -204,7 +204,7 @@ async fn publish_without_confirm(
                 mandatory: true,
                 ..Default::default()
             },
-            &payload,
+            payload,
             BasicProperties::default().with_delivery_mode(2),
         )
         .await;

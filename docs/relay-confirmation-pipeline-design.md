@@ -1,6 +1,12 @@
 # Outbox relay confirmation pipeline design
 
-Status: **design only; implementation is not approved by this document**.
+Status: **blocked design; implementation is not approved**.
+
+## Implementation blocker discovered during review
+
+A relay lease and ordered confirmation collection are not sufficient for safe pipelining. If confirmation for sequence `N` fails after later messages have been published, those later commands can execute before sequence `N` is retried. Marking only a contiguous confirmed prefix as sent does not prevent that execution-order violation.
+
+Therefore, the flow below is **not approved for implementation**. A safe pipelined design requires a consumer-side sequence/reorder protocol (or another explicit mechanism that prevents later execution until earlier failures are resolved). The alternative is to retain sequential confirmations. No implementation changes from the attempted pipelining work remain in this branch.
 
 ## Context and evidence
 
@@ -56,7 +62,7 @@ Important distinctions:
 
 ## Failure and recovery semantics
 
-Only a contiguous confirmed prefix is eligible for the batched `sent` update. If a failure occurs at sequence `N`, entries before `N` may be flushed after their confirmations are validated; entry `N` and every later entry remain `pending`, even if a later confirmation arrived. This prevents retry from reordering the failed command behind later commands.
+Only a contiguous confirmed prefix is eligible for the batched `sent` update. If a failure occurs at sequence `N`, entries before `N` may be flushed after their confirmations are validated; entry `N` and every later entry remain `pending`, even if a later confirmation arrived. **This status policy alone does not prevent later commands from executing before the failed command is retried.** Consumer-side sequencing is required before this flow can be implemented safely.
 
 | Condition | Required behavior |
 |---|---|
@@ -111,9 +117,9 @@ Extend the existing opt-in relay metrics with in-flight count, in-flight bytes, 
 
 ## Decisions required before implementation
 
-1. Approve the separate relay lease as the global ordering prerequisite, or select a different explicitly designed ordering mechanism.
-2. Approve the contiguous-prefix failure policy and the proposed configuration bounds.
-3. Approve implementation and the controlled benchmark plan after this design is reviewed.
+1. Choose between a consumer-side sequence/reorder protocol and retaining sequential confirmations. A relay lease alone is not sufficient.
+2. If consumer sequencing is selected, approve its protocol, migration, compatibility, and failure-recovery design before implementation.
+3. Approve any subsequent implementation and controlled benchmark plan only after the ordering blocker is resolved.
 
 ## Non-goals
 

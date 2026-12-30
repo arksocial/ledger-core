@@ -17,6 +17,7 @@
 - Identified a critical prerequisite: `pending_outbox` has no claim or relay leadership check (`src/db.rs:343-363`), so multiple relay processes can currently publish the same rows.
 - Recommended a separate database-backed relay lease rather than reusing writer leadership, with fenced status updates and a drain-before-rollout procedure.
 - Proposed sequential publish-frame calls on one channel, ordered confirmation collection, a contiguous confirmed-prefix flush policy, finite timeouts, and count plus byte bounds.
+- Found a critical ordering blocker during implementation review: later commands can execute before an earlier failed command is retried, even with a relay lease and contiguous-prefix status updates. The attempted implementation was reverted and no implementation changes remain in this branch.
 
 ## Design decisions and trade-offs
 
@@ -30,19 +31,14 @@
 
 - Read the current relay, repository, writer-leadership, migration, and Lapin confirmation implementations.
 - Confirmed the current relay has no relay leadership or cross-process ordering mechanism.
-- Documentation-only change; no Rust tests, benchmark, migration, or implementation check was run for this design.
+- Documentation-only change remains in the branch; no Rust tests, benchmark, migration, or implementation check is claimed for the final design.
+- An implementation attempt was stopped and reverted after identifying the execution-order blocker. No implementation changes remain in this branch.
 - `git diff --check` and final diff review are recorded in the delivery commit.
 
 ## Full final response
 
-The design proposes bounded confirmation pipelining without concurrent publish calls. It preserves sequential frame writes and settles confirmations in publish order, while flushing only a contiguous confirmed prefix. A separate relay lease is a **prerequisite**, because the current code does not prevent multiple relay processes from publishing the same pending rows.
+The original design proposed bounded confirmation pipelining without concurrent publish calls. Review found that a relay lease and ordered confirmation collection do **not** solve execution ordering during failures: later commands can execute before an earlier failed command is retried. The attempted implementation was reverted, and no implementation changes remain in this branch.
 
-The design also defines timeout, nack, returned-message, publish-error, pause, database-error, and crash behavior. It keeps mandatory routing, confirmations, receipts, fencing, and idempotency intact. Initial configuration preserves sequential behavior with in-flight `1`; higher values require A/B benchmark evidence.
+**Implementation is blocked.** The required decision is whether to design a consumer-side sequence/reorder protocol or retain sequential confirmations. A relay lease alone is insufficient. Any later implementation must also address timeout, nack, returned-message, publish-error, pause, database-error, crash, migration, compatibility, and benchmark behavior.
 
-**Implementation is not approved yet.** The required decisions are:
-
-1. Approve the separate relay lease or choose another explicit global ordering mechanism.
-2. Approve the contiguous-prefix failure policy and configuration bounds.
-3. Approve implementation and the controlled `1`/`8`/`16`/`32` benchmark plan after review.
-
-Prioritized next step: review [the design](../docs/relay-confirmation-pipeline-design.md) and make those decisions before any relay code or migration is changed.
+Prioritized next step: review [the corrected design](../docs/relay-confirmation-pipeline-design.md) and choose the ordering mechanism before any relay code or migration is changed.

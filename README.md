@@ -17,7 +17,7 @@ The engine election is backed by the PostgreSQL `writer_leadership` row. Only th
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)` and payload hash for new records.
-3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with `balance_after` snapshot.
+3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with ordered, transaction-local `balance_after` snapshots. For repeated account references, funds constraints are evaluated against the journal’s final net balance; intermediate snapshots are not committed account states.
 4. `fx_rates` — time-stamped exchange rates by base/quote currency, source, and effective time.
 5. `transaction_reversals` — one-to-one mapping between an original transaction and its reversal.
 6. `fund_holds` — idempotent fund reservations with `held` and `released` states and payload hash for new records.
@@ -142,6 +142,8 @@ Change an account state:
 ```
 
 Holds require an `active` account and cannot exceed `available_balance`. A transaction cannot reduce an account below its held balance, even when `allow_negative` is enabled.
+
+Regular single and batch posting aggregate repeated account deltas with checked arithmetic. Closed and frozen-account status checks apply to every original entry, while held-funds and non-negative-balance checks apply to each account’s final net balance. Entry order and transaction-local snapshots are preserved, and only the final net balance is committed. Batch commands remain sequential, and each touched account’s version increments once per accepted journal.
 
 ## HTTP API
 
@@ -273,6 +275,14 @@ cargo run --bin idempotency_e2e_test
 ```
 
 It verifies account-configuration conflicts, payload binding for regular and batch transactions, holds, FX, revaluation, and reversal replay behavior.
+
+With PostgreSQL running, execute the atomic-journal integration test:
+
+```bash
+cargo run --bin atomic_journal_e2e_test
+```
+
+It verifies final-net validation for repeated accounts in single and batch posting, ordered snapshots, invalid-final rollback, sequential batch state, frozen-entry checks, version increments, and batch overflow isolation.
 
 With PostgreSQL running and no other active writer, execute the writer-fencing integration test:
 

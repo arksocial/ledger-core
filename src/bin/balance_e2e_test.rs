@@ -40,6 +40,13 @@ async fn account_state(pool: &sqlx::PgPool, code: &str) -> anyhow::Result<(i64, 
     Ok((balance, held_balance, status))
 }
 
+async fn account_version(pool: &sqlx::PgPool, code: &str) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar("SELECT version FROM accounts WHERE code = $1")
+        .bind(code)
+        .fetch_one(pool)
+        .await?)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
@@ -123,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         "single posting must persist the final net account balance"
     );
 
+    let version_before_batch = account_version(&pool, &e).await?;
     let batch = repo
         .post_transactions_batch(&[transaction(
             format!("balance:atomic-batch:{short_id}"),
@@ -151,6 +159,10 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(
         batch_snapshots == vec![-50, 50],
         "batch posting must preserve ordered transaction-local snapshots"
+    );
+    anyhow::ensure!(
+        account_version(&pool, &e).await? == version_before_batch + 1,
+        "batch must increment an account version once per journal, not once per entry"
     );
 
     let invalid_atomic = repo

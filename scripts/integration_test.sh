@@ -16,6 +16,15 @@ fi
 echo "Starting PostgreSQL and RabbitMQ..."
 docker compose up -d --wait
 
+echo "Checking formatting..."
+cargo fmt --all -- --check
+
+echo "Checking all targets..."
+cargo check --all-targets
+
+echo "Running Clippy..."
+cargo clippy --all-targets -- -D warnings
+
 echo "Running Rust unit and target tests..."
 cargo test --all-targets
 

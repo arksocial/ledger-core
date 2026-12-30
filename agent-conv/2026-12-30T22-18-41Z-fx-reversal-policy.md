@@ -24,7 +24,7 @@ Environment: userspace PostgreSQL 16 (zonky embedded binaries) on localhost:5432
 ## Policy notes / follow-ups
 
 - Reversing the **original** FX transaction after revaluations remains allowed: corrections stay posted and the basis still matches them, so no basis divergence occurs; the business meaning of that sequence is a separate policy question.
-- Reversal-of-reversal chains beyond one level (reversing a reversal of a correction) are rejected by the same metadata check; deeper pathological nesting is out of scope.
+- Reversing a reversal of a correction (R2: R2→R→C) is allowed: the check loads R and finds `reversal` (not `revaluation`) metadata. This is reachable only with legacy data (new reversals of corrections are rejected) and does not create a new divergence mechanism. Follow-up: derive the valuation basis on read from the active correction chain instead of storing it in `fx_valuation_state`; that would eliminate this bug class entirely and would allow correction reversals safely.
 
 ## Full final response recorded
 

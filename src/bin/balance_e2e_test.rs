@@ -207,6 +207,34 @@ async fn main() -> anyhow::Result<()> {
         "rejected batch journal changed account balance"
     );
 
+    // Commands remain sequential inside a batch: the second command must see
+    // the first command's accepted final balance, and fail independently.
+    let sequential = repo
+        .post_transactions_batch(&[
+            transaction(
+                format!("balance:sequential-first:{short_id}"),
+                vec![entry(e.clone(), -40), entry(f.clone(), 40)],
+            ),
+            transaction(
+                format!("balance:sequential-second:{short_id}"),
+                vec![entry(e.clone(), -20), entry(f.clone(), 20)],
+            ),
+        ])
+        .await?;
+    let mut sequential = sequential.into_iter();
+    sequential.next().unwrap()?;
+    anyhow::ensure!(
+        matches!(
+            sequential.next().unwrap(),
+            Err(LedgerError::InsufficientFunds { .. })
+        ),
+        "later batch command must validate against earlier accepted commands"
+    );
+    anyhow::ensure!(
+        account_state(&pool, &e).await?.0 == 10,
+        "batch failure isolation or sequential balance state is incorrect"
+    );
+
     let hold = repo
         .hold_funds(&HoldFundsCmd {
             idempotency_key: format!("balance:hold:{short_id}"),

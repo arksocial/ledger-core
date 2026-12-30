@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use lapin::{options::ConfirmSelectOptions, Connection};
+use lapin::options::ConfirmSelectOptions;
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -119,10 +119,11 @@ pub fn spawn_intake_batcher(
 
 #[derive(Clone)]
 pub struct AdminContext {
-    pub connection: Option<Arc<Connection>>,
     pub replay_lock: Arc<Mutex<()>>,
     pub metrics: Arc<OperationalMetrics>,
-    pub breaker: CircuitBreaker,
+    pub intake_breaker: CircuitBreaker,
+    pub relay_breaker: CircuitBreaker,
+    pub consumer_breaker: CircuitBreaker,
     pub writer_control: WriterControl,
     pub intake_tx: tokio::sync::mpsc::Sender<IntakeItem>,
     pub amqp_url: String,
@@ -311,7 +312,7 @@ async fn route(
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     match (method, path) {
         ("POST", "/commands") => {
-            if admin_context.writer_control.is_paused() || admin_context.breaker.is_open() {
+            if admin_context.writer_control.is_paused() || admin_context.intake_breaker.is_open() {
                 return Ok((
                     503,
                     serde_json::json!({ "error": "command intake paused" }),
@@ -351,7 +352,7 @@ async fn route(
         }
         ("POST", "/commands/batch") => {
             const MAX_API_BATCH_SIZE: usize = 500;
-            if admin_context.writer_control.is_paused() || admin_context.breaker.is_open() {
+            if admin_context.writer_control.is_paused() || admin_context.intake_breaker.is_open() {
                 return Ok((
                     503,
                     serde_json::json!({ "error": "command intake paused" }),
@@ -393,9 +394,13 @@ async fn route(
             ))
         }
         ("GET", "/health") => {
+            let intake = admin_context.intake_breaker.snapshot();
+            let relay = admin_context.relay_breaker.snapshot();
+            let consumer = admin_context.consumer_breaker.snapshot();
+            let any_open = intake.state == "open" || relay.state == "open" || consumer.state == "open";
             let status = if admin_context.writer_control.is_paused() {
                 "paused"
-            } else if admin_context.breaker.is_open() {
+            } else if any_open {
                 "degraded"
             } else {
                 "ok"
@@ -405,17 +410,36 @@ async fn route(
                 serde_json::json!({
                     "status": status,
                     "writer_paused": admin_context.writer_control.is_paused(),
-                    "circuit_breaker": admin_context.breaker.snapshot(),
+                    "circuit_breakers": {
+                        "intake": intake,
+                        "relay": relay,
+                        "consumer": consumer,
+                    },
                 }),
             ))
         }
         ("GET", "/metrics") => {
-            let Some(connection) = admin_context.connection.clone() else {
-                return Ok((503, serde_json::json!({ "error": "broker unavailable" })));
+            let queue_metrics = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                admin::check_broker_health(
+                    &admin_context.amqp_url,
+                    &admin_context.queue,
+                    &admin_context.dlq,
+                ),
+            )
+            .await;
+            let queue_metrics = match queue_metrics {
+                Ok(Ok(health)) => health,
+                Ok(Err(_)) => {
+                    return Ok((503, serde_json::json!({ "error": "broker unavailable" })))
+                }
+                Err(_) => {
+                    return Ok((
+                        408,
+                        serde_json::json!({ "error": "broker metrics timeout" }),
+                    ))
+                }
             };
-            let channel = connection.create_channel().await?;
-            let queue_metrics =
-                admin::metrics(&channel, &admin_context.queue, &admin_context.dlq).await?;
             Ok((
                 200,
                 serde_json::json!({
@@ -424,7 +448,11 @@ async fn route(
                     "operational": admin_context.metrics.snapshot(),
                     "failsafe": {
                         "writer_paused": admin_context.writer_control.is_paused(),
-                        "circuit_breaker": admin_context.breaker.snapshot(),
+                        "circuit_breakers": {
+                            "intake": admin_context.intake_breaker.snapshot(),
+                            "relay": admin_context.relay_breaker.snapshot(),
+                            "consumer": admin_context.consumer_breaker.snapshot(),
+                        },
                     },
                 }),
             ))
@@ -464,7 +492,9 @@ async fn route(
                     match broker_health {
                         Ok(Ok(health)) if health.queue.consumers > 0 => {
                             admin_context.writer_control.resume();
-                            admin_context.breaker.record_success();
+                            admin_context.intake_breaker.record_success();
+                            admin_context.relay_breaker.record_success();
+                            admin_context.consumer_breaker.record_success();
                             Ok((200, serde_json::json!({ "status": "resumed" })))
                         }
                         Ok(Ok(_)) => Ok((
@@ -518,11 +548,13 @@ async fn route(
                     serde_json::json!({ "error": "limit must be positive" }),
                 ));
             }
-            let Some(connection) = admin_context.connection.clone() else {
-                return Ok((503, serde_json::json!({ "error": "broker unavailable" })));
-            };
             let replay = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 let _guard = admin_context.replay_lock.lock().await;
+                let connection = lapin::Connection::connect(
+                    &admin_context.amqp_url,
+                    lapin::ConnectionProperties::default(),
+                )
+                .await?;
                 let channel = connection.create_channel().await?;
                 channel
                     .confirm_select(ConfirmSelectOptions::default())
@@ -541,7 +573,13 @@ async fn route(
             })
             .await;
             let replayed = match replay {
-                Ok(result) => result?,
+                Ok(Ok(replayed)) => replayed,
+                Ok(Err(err)) => {
+                    return Ok((
+                        503,
+                        serde_json::json!({ "error": format!("replay failed: {err}") }),
+                    ))
+                }
                 Err(_) => return Ok((408, serde_json::json!({ "error": "replay timeout" }))),
             };
             Ok((

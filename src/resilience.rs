@@ -122,6 +122,17 @@ mod tests {
     }
 
     #[test]
+    fn independent_breakers_isolate_failures() {
+        let intake = CircuitBreaker::new(1, Duration::from_secs(60));
+        let relay = CircuitBreaker::new(1, Duration::from_secs(60));
+        intake.record_failure();
+        assert!(intake.is_open());
+        assert!(!relay.is_open());
+        relay.record_success();
+        assert!(intake.is_open());
+    }
+
+    #[test]
     fn writer_control_pauses_and_resumes() {
         let control = WriterControl::default();
         assert!(!control.is_paused());

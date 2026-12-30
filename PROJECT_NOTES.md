@@ -39,7 +39,7 @@ Posts a regular double-entry transaction with:
 - at least two entries
 - signed amounts in minor units
 
-Validation enforces non-zero amounts, checked arithmetic, zero-sum entries, account existence, currency matching, and sufficient funds unless the account allows negative balances.
+Validation enforces non-zero amounts, checked arithmetic, zero-sum entries, account existence, and currency matching. Regular single and batch posting preserve repeated account entries and ordered transaction-local snapshots. Closed and frozen-account status checks apply to every original entry; held-funds and non-negative-balance checks apply to each account’s final net balance. Only that final balance is committed. Batch commands remain sequential, and each touched account’s version increments once per accepted journal.
 
 ### `post_fx_transaction`
 
@@ -83,6 +83,7 @@ Important invariants:
 - Entries for each transaction and currency must sum to zero.
 - Transaction and entry tables are append-only through database triggers.
 - Account updates and ledger inserts happen in atomic database transactions.
+- Regular journal funds constraints use the final net balance per account; intermediate snapshots are not committed account states.
 - Accounts are locked in deterministic order to reduce deadlock risk.
 - Duplicate idempotency keys return the existing transaction as a replay.
 - Optional `expires_at` values are rejected once expired.
@@ -179,6 +180,7 @@ Important variables:
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
 - `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.
 - `idempotency_e2e_test` — verifies account-configuration conflicts and payload binding for regular, batch, hold, FX, revaluation, and reversal commands.
+- `atomic_journal_e2e_test` — verifies final-net validation for repeated accounts, ordered snapshots, invalid-final rollback, sequential batches, frozen-entry checks, version increments, and overflow isolation.
 - `writer_fencing_e2e_test` — verifies leader election, lease expiry, stale-writer fencing, token growth, release/reacquisition, and simultaneous startup.
 - `trial_balance_e2e_test` — verifies trial-balance reconciliation, currency filtering, holds, drift detection, report indexes, and snapshot isolation.
 - `bench_trial_balance` — measures trial-balance latency over a bounded transaction workload; defaults to 1,000 transactions and caps automatic runs at 100,000.

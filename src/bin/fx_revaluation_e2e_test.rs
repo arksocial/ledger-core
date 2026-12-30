@@ -5,7 +5,8 @@ use sqlx::postgres::PgPoolOptions;
 use ledger_core::config::Config;
 use ledger_core::db::LedgerRepository;
 use ledger_core::domain::{
-    CreateAccountCmd, PostFxTransactionCmd, RevalueFxTransactionCmd,
+    CreateAccountCmd, EntryInput, PostFxTransactionCmd, PostTransactionCmd,
+    RevalueFxTransactionCmd, ReverseTransactionCmd,
 };
 
 #[tokio::main]
@@ -113,9 +114,75 @@ async fn main() -> anyhow::Result<()> {
         "clearing IDR must return to its original balance"
     );
 
-    println!("r1={} r2={} r3={}", r1.transaction_id, r2.transaction_id, r3.transaction_id);
+    let rejected = repo
+        .reverse_transaction(&ReverseTransactionCmd {
+            idempotency_key: format!("fxreval:reverse-correction:{short_id}"),
+            transaction_id: r1.transaction_id,
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .await;
+    anyhow::ensure!(
+        matches!(rejected, Err(ledger_core::error::LedgerError::Validation(_))),
+        "reversing a revaluation correction must be rejected as a validation error"
+    );
+
+    let r4 = repo
+        .revalue_fx_transaction(&revalue(format!("fxreval:r4:{short_id}"), "16100.00"))
+        .await?;
+    anyhow::ensure!(
+        balance(&pool, &fx_to).await? == 16_100_000,
+        "basis must be unchanged after the rejected correction reversal"
+    );
+
+    let usd_peer = format!("user:fxreval:peer:{short_id}");
+    repo.create_account(&CreateAccountCmd {
+        code: usd_peer.clone(),
+        currency: "USD".into(),
+        allow_negative: true,
+    })
+    .await?;
+    let regular = repo
+        .post_transaction(&PostTransactionCmd {
+            idempotency_key: format!("fxreval:regular:{short_id}"),
+            currency: "USD".into(),
+            description: "regular reversal sanity".into(),
+            metadata: serde_json::json!({}),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: fx_from.clone(),
+                    amount: -100,
+                },
+                EntryInput {
+                    account_code: usd_peer.clone(),
+                    amount: 100,
+                },
+            ],
+        })
+        .await?;
+    let regular_reversal = repo
+        .reverse_transaction(&ReverseTransactionCmd {
+            idempotency_key: format!("fxreval:reverse-regular:{short_id}"),
+            transaction_id: regular.transaction_id,
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .await?;
+    anyhow::ensure!(
+        !regular_reversal.replayed,
+        "regular transaction reversal must still succeed"
+    );
+
+    println!(
+        "r1={} r2={} r3={} r4={}",
+        r1.transaction_id, r2.transaction_id, r3.transaction_id, r4.transaction_id
+    );
     println!("incremental_revaluation=ok");
     println!("revaluation_round_trip=ok");
     println!("idempotent_replay=ok");
+    println!("correction_reversal_rejected=ok");
+    println!("basis_stable_after_rejected_reversal=ok");
+    println!("regular_reversal_still_works=ok");
     Ok(())
 }

@@ -112,7 +112,7 @@ Reverse a transaction:
 }
 ```
 
-Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing reversal.
+Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing reversal. Revaluation corrections cannot be reversed; undo a revaluation by revaluing to the desired rate instead, keeping the committed valuation basis consistent with posted history.
 
 Hold funds against an available balance:
 ```json

@@ -2306,6 +2306,43 @@ impl LedgerRepository {
             });
         }
 
+        let original_metadata: serde_json::Value = sqlx::query_scalar(
+            "SELECT metadata FROM transactions WHERE id = $1",
+        )
+        .bind(cmd.transaction_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(serde_json::Value::Null);
+        let is_revaluation_correction = original_metadata
+            .pointer("/revaluation/original_transaction_id")
+            .is_some();
+        let is_reversal_of_correction = if let Some(correction_id) = original_metadata
+            .pointer("/reversal/original_transaction_id")
+            .and_then(|value| value.as_str())
+            .and_then(|value| Uuid::parse_str(value).ok())
+        {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT metadata FROM transactions WHERE id = $1",
+            )
+            .bind(correction_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(|metadata| {
+                metadata
+                    .pointer("/revaluation/original_transaction_id")
+                    .is_some()
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if is_revaluation_correction || is_reversal_of_correction {
+            return Err(LedgerError::Validation(
+                "revaluation corrections cannot be reversed; revalue to the desired rate instead"
+                    .into(),
+            ));
+        }
+
         let mut net_deltas: BTreeMap<&str, (&str, i64)> = BTreeMap::new();
         for entry in &reversal_entries {
             let slot = net_deltas

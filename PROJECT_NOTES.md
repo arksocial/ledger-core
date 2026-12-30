@@ -63,7 +63,7 @@ Revalues an existing FX transaction at a new rate and posts an idempotent correc
 
 ### `reverse_transaction`
 
-Reverses any existing transaction by posting an atomic correction that negates the original entries. The correction metadata links to the original transaction, and attempting to reverse the same transaction again returns the existing reversal.
+Reverses any existing transaction by posting an atomic correction that negates the original entries. The correction metadata links to the original transaction, and attempting to reverse the same transaction again returns the existing reversal. Revaluation corrections (and reversals of them) are rejected: a revaluation is undone by revaluing to the desired rate, so the committed valuation basis in `fx_valuation_state` cannot diverge from posted history. Legacy reversal replays remain idempotent.
 
 ## Database Model
 

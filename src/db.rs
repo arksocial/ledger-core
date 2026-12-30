@@ -44,11 +44,7 @@ struct AccountState {
 }
 
 impl AccountState {
-    fn validate_entry_status(
-        &self,
-        account_code: &str,
-        delta: i64,
-    ) -> Result<(), LedgerError> {
+    fn validate_entry_status(&self, account_code: &str, delta: i64) -> Result<(), LedgerError> {
         if self.status == "closed" {
             return Err(LedgerError::AccountClosed(account_code.to_string()));
         }
@@ -977,7 +973,6 @@ impl LedgerRepository {
                     actual: state.currency.clone(),
                 });
             }
-            state.validate_final_balance(code, state.balance, *delta)?;
             account_states.insert((*code).to_string(), state);
         }
 
@@ -986,6 +981,12 @@ impl LedgerRepository {
                 .get(&entry.account_code)
                 .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
             state.validate_entry_status(&entry.account_code, entry.amount)?;
+        }
+        for (code, delta) in &net_deltas {
+            let state = account_states
+                .get(*code)
+                .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
+            state.validate_final_balance(code, state.balance, *delta)?;
         }
 
         // 3. Insert immutable transaction header.
@@ -1018,7 +1019,9 @@ impl LedgerRepository {
             let running = snapshot_balances
                 .get_mut(&entry.account_code)
                 .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
-            *running = running.checked_add(entry.amount).ok_or(LedgerError::Overflow)?;
+            *running = running
+                .checked_add(entry.amount)
+                .ok_or(LedgerError::Overflow)?;
 
             sqlx::query(
                 r#"
@@ -1793,7 +1796,7 @@ impl LedgerRepository {
             // Validate the complete journal before changing shared batch state.
             // Status rules apply to every original entry; funds rules apply to the
             // aggregate account delta for this atomic command.
-            let mut net_deltas: HashMap<&str, i64> = HashMap::new();
+            let mut net_deltas: BTreeMap<&str, i64> = BTreeMap::new();
             let mut cmd_err: Option<LedgerError> = None;
             for entry in &cmd.entries {
                 let Some(state) = accounts.get(&entry.account_code) else {
@@ -1827,9 +1830,7 @@ impl LedgerRepository {
                     let state = accounts
                         .get(*code)
                         .ok_or_else(|| LedgerError::AccountNotFound((*code).to_string()))?;
-                    if let Err(err) =
-                        state.validate_final_balance(code, state.balance, *delta)
-                    {
+                    if let Err(err) = state.validate_final_balance(code, state.balance, *delta) {
                         cmd_err = Some(err);
                         break;
                     }
@@ -1854,7 +1855,9 @@ impl LedgerRepository {
                     .get(entry.account_code.as_str())
                     .copied()
                     .unwrap_or(state.balance);
-                let next = running.checked_add(entry.amount).ok_or(LedgerError::Overflow)?;
+                let next = running
+                    .checked_add(entry.amount)
+                    .ok_or(LedgerError::Overflow)?;
                 snapshot_balances.insert(entry.account_code.as_str(), next);
                 entry_balances.push(next);
             }

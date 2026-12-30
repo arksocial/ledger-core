@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -111,11 +113,18 @@ impl PostTransactionCmd {
         }
 
         let mut sum: i64 = 0;
+        let mut account_codes = HashSet::with_capacity(self.entries.len());
         for entry in &self.entries {
             if entry.account_code.trim().is_empty() {
                 return Err(LedgerError::Validation(
                     "entry account_code must not be empty".into(),
                 ));
+            }
+            if !account_codes.insert(entry.account_code.as_str()) {
+                return Err(LedgerError::Validation(format!(
+                    "account {} appears more than once in a transaction",
+                    entry.account_code
+                )));
             }
             if entry.amount == 0 {
                 return Err(LedgerError::Validation(
@@ -590,6 +599,30 @@ mod tests {
             ],
         };
         assert!(matches!(cmd.validate(), Err(LedgerError::Validation(_))));
+    }
+
+    #[test]
+    fn rejects_duplicate_account_entries_even_when_net_delta_is_zero() {
+        let cmd = PostTransactionCmd {
+            idempotency_key: "tx-duplicate-account".into(),
+            currency: "USD".into(),
+            description: "ambiguous running balance".into(),
+            metadata: serde_json::json!({}),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: "user:alice".into(),
+                    amount: -100,
+                },
+                EntryInput {
+                    account_code: "user:alice".into(),
+                    amount: 100,
+                },
+            ],
+        };
+
+        assert!(matches!(cmd.validate(), Err(LedgerError::Validation(message))
+            if message.contains("appears more than once")));
     }
 
     #[test]

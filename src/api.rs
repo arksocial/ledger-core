@@ -349,6 +349,49 @@ async fn route(
                 )),
             }
         }
+        ("POST", "/commands/batch") => {
+            const MAX_API_BATCH_SIZE: usize = 500;
+            if admin_context.writer_control.is_paused() || admin_context.breaker.is_open() {
+                return Ok((
+                    503,
+                    serde_json::json!({ "error": "command intake paused" }),
+                ));
+            }
+            let envelopes = match commands::parse_api_command_batch(body, MAX_API_BATCH_SIZE) {
+                Ok(envelopes) => envelopes,
+                Err(err) => {
+                    return Ok((400, serde_json::json!({ "error": err })));
+                }
+            };
+            let results = repo.enqueue_commands_batch(&envelopes).await?;
+            let items: Vec<serde_json::Value> = envelopes
+                .iter()
+                .zip(results)
+                .map(|(envelope, result)| match result {
+                    Ok(true) => serde_json::json!({
+                        "command_id": envelope.command_id,
+                        "status": "accepted",
+                    }),
+                    Ok(false) => serde_json::json!({
+                        "command_id": envelope.command_id,
+                        "status": "duplicate",
+                    }),
+                    Err(err) => serde_json::json!({
+                        "command_id": envelope.command_id,
+                        "status": "rejected",
+                        "error": err.to_string(),
+                    }),
+                })
+                .collect();
+            Ok((
+                202,
+                serde_json::json!({
+                    "status": "accepted",
+                    "count": items.len(),
+                    "results": items,
+                }),
+            ))
+        }
         ("GET", "/health") => {
             let status = if admin_context.writer_control.is_paused() {
                 "paused"

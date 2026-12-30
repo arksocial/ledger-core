@@ -81,6 +81,40 @@ pub fn parse_api_command(
     })
 }
 
+pub fn parse_api_command_batch(
+    payload: &[u8],
+    max_batch: usize,
+) -> Result<Vec<CommandEnvelope>, String> {
+    let items: Vec<serde_json::Value> =
+        serde_json::from_slice(payload).map_err(|err| err.to_string())?;
+    if items.is_empty() {
+        return Err("batch must not be empty".to_string());
+    }
+    if items.len() > max_batch {
+        return Err(format!("batch size exceeds maximum of {max_batch}"));
+    }
+
+    let mut envelopes = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let message: CommandMessage =
+            serde_json::from_value(item).map_err(|err| format!("item {idx}: {err}"))?;
+        let envelope = match message {
+            CommandMessage::Envelope(envelope) => {
+                if envelope.command_id.is_nil() {
+                    return Err(format!("item {idx}: command_id must be a non-nil UUID"));
+                }
+                envelope
+            }
+            CommandMessage::Legacy(command) => CommandEnvelope {
+                command_id: command_hash(&command).map_err(|err| format!("item {idx}: {err}"))?,
+                command,
+            },
+        };
+        envelopes.push(envelope);
+    }
+    Ok(envelopes)
+}
+
 pub fn parse_command(payload: &[u8]) -> Result<ParsedCommand, serde_json::Error> {
     parse_command_with_replay(payload, false)
 }
@@ -194,5 +228,42 @@ mod tests {
 
         assert!(parsed.replay);
         assert!(!parse_command(CREATE_ACCOUNT.as_bytes()).unwrap().replay);
+    }
+
+    #[test]
+    fn api_batch_accepts_envelopes_and_legacy_commands() {
+        let id = Uuid::now_v7();
+        let payload = serde_json::json!([
+            {
+                "command_id": id,
+                "command": serde_json::from_str::<LedgerCommand>(CREATE_ACCOUNT).unwrap()
+            },
+            serde_json::from_str::<LedgerCommand>(CREATE_ACCOUNT).unwrap()
+        ]);
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let envelopes = parse_api_command_batch(&bytes, 10).unwrap();
+
+        assert_eq!(envelopes.len(), 2);
+        assert_eq!(envelopes[0].command_id, id);
+        assert_eq!(
+            envelopes[1].command_id,
+            command_hash(&envelopes[1].command).unwrap()
+        );
+    }
+
+    #[test]
+    fn api_batch_rejects_empty_oversized_and_nil_ids() {
+        assert!(parse_api_command_batch(b"[]", 10).is_err());
+
+        let single = serde_json::from_str::<serde_json::Value>(CREATE_ACCOUNT).unwrap();
+        let two = serde_json::to_vec(&vec![single.clone(), single]).unwrap();
+        assert!(parse_api_command_batch(&two, 1).is_err());
+
+        let nil_envelope = serde_json::to_vec(&serde_json::json!([{
+            "command_id": Uuid::nil(),
+            "command": serde_json::from_str::<LedgerCommand>(CREATE_ACCOUNT).unwrap()
+        }]))
+        .unwrap();
+        assert!(parse_api_command_batch(&nil_envelope, 10).is_err());
     }
 }

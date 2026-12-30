@@ -984,14 +984,23 @@ impl LedgerRepository {
         .execute(&mut **tx)
         .await?;
 
-        // 4. Insert immutable entry legs and track running balance_after.
+        // 4. Preserve every supplied journal leg and its order. Account-level
+        // constraints were validated once against the aggregate net delta above.
+        // balance_after is the ordered, intra-journal running projection; an
+        // intermediate projection may cross a limit because journal legs commit
+        // atomically. Only the final aggregate balance is an account state.
+        let mut running_balances: BTreeMap<String, i64> = account_states
+            .iter()
+            .map(|(code, state)| (code.clone(), state.balance))
+            .collect();
         for entry in &cmd.entries {
             let state = account_states
+                .get(&entry.account_code)
+                .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
+            let running = running_balances
                 .get_mut(&entry.account_code)
                 .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
-            let next_balance =
-                state.next_balance(&entry.account_code, state.balance, entry.amount)?;
-            state.balance = next_balance;
+            *running = running.checked_add(entry.amount).ok_or(LedgerError::Overflow)?;
 
             sqlx::query(
                 r#"
@@ -1003,9 +1012,14 @@ impl LedgerRepository {
             .bind(state.id)
             .bind(&currency)
             .bind(entry.amount)
-            .bind(next_balance)
+            .bind(*running)
             .execute(&mut **tx)
             .await?;
+        }
+        for (code, balance) in running_balances {
+            if let Some(state) = account_states.get_mut(&code) {
+                state.balance = balance;
+            }
         }
 
         // 5. Persist final account balances and bump optimistic version.
@@ -1759,12 +1773,10 @@ impl LedgerRepository {
 
             let currency = cmd.currency.to_ascii_uppercase();
 
-            // Dry-run this command against current in-memory balances so a failure
-            // never partially mutates any account state.
-            let mut running_balances: HashMap<&str, i64> = HashMap::new();
-            let mut entry_balances = Vec::with_capacity(cmd.entries.len());
+            // Validate each distinct account once against this command's net
+            // movement. Journal legs remain separate and retain input order.
+            let mut net_deltas: HashMap<&str, i64> = HashMap::new();
             let mut cmd_err: Option<LedgerError> = None;
-
             for entry in &cmd.entries {
                 let Some(state) = accounts.get(&entry.account_code) else {
                     cmd_err = Some(LedgerError::AccountNotFound(entry.account_code.clone()));
@@ -1778,21 +1790,47 @@ impl LedgerRepository {
                     });
                     break;
                 }
-                let running = running_balances
-                    .get(entry.account_code.as_str())
-                    .copied()
-                    .unwrap_or(state.balance);
-                let next = match state.next_balance(&entry.account_code, running, entry.amount) {
-                    Ok(next) => next,
-                    Err(err) => {
+                let delta = net_deltas.entry(entry.account_code.as_str()).or_insert(0);
+                match delta.checked_add(entry.amount) {
+                    Some(next) => *delta = next,
+                    None => {
+                        cmd_err = Some(LedgerError::Overflow);
+                        break;
+                    }
+                }
+            }
+            if cmd_err.is_none() {
+                for (code, delta) in &net_deltas {
+                    let state = accounts.get(*code).expect("account was checked above");
+                    if let Err(err) = state.next_balance(code, state.balance, *delta) {
                         cmd_err = Some(err);
                         break;
                     }
-                };
-                running_balances.insert(entry.account_code.as_str(), next);
-                entry_balances.push(next);
+                }
+            }
+            if let Some(err) = cmd_err {
+                results.push(Err(err));
+                continue;
             }
 
+            // Compute ordered per-entry balance projections without reapplying
+            // account limits to intermediate journal lines.
+            let mut running_balances: HashMap<&str, i64> = HashMap::new();
+            let mut entry_balances = Vec::with_capacity(cmd.entries.len());
+            for entry in &cmd.entries {
+                let state = accounts.get(&entry.account_code).expect("account was validated");
+                let running = running_balances
+                    .entry(entry.account_code.as_str())
+                    .or_insert(state.balance);
+                *running = match running.checked_add(entry.amount) {
+                    Some(next) => next,
+                    None => {
+                        cmd_err = Some(LedgerError::Overflow);
+                        break;
+                    }
+                };
+                entry_balances.push(*running);
+            }
             if let Some(err) = cmd_err {
                 results.push(Err(err));
                 continue;
@@ -1810,19 +1848,23 @@ impl LedgerRepository {
 
             for (entry, next_balance) in cmd.entries.iter().zip(entry_balances) {
                 let state = accounts
-                    .get_mut(&entry.account_code)
+                    .get(&entry.account_code)
                     .ok_or_else(|| LedgerError::AccountNotFound(entry.account_code.clone()))?;
-                state.balance = next_balance;
-                state.dirty_bumps = state
-                    .dirty_bumps
-                    .checked_add(1)
-                    .ok_or(LedgerError::Overflow)?;
-
                 ent_tx_ids.push(tx_id);
                 ent_acct_ids.push(state.id);
                 ent_currencies.push(currency.clone());
                 ent_amounts.push(entry.amount);
                 ent_balances_after.push(next_balance);
+            }
+            for (code, delta) in net_deltas {
+                let state = accounts
+                    .get_mut(code)
+                    .ok_or_else(|| LedgerError::AccountNotFound(code.to_string()))?;
+                state.balance = state.balance.checked_add(delta).ok_or(LedgerError::Overflow)?;
+                state.dirty_bumps = state
+                    .dirty_bumps
+                    .checked_add(1)
+                    .ok_or(LedgerError::Overflow)?;
             }
 
             results.push(Ok(PostedTransaction {

@@ -1985,7 +1985,46 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         cmd.validate()?;
 
-        let row = sqlx::query("SELECT metadata FROM transactions WHERE id = $1")
+        let command_hash = idempotency_hash("revalue_fx_transaction", cmd)?;
+        let existing = sqlx::query(
+            "SELECT id, metadata FROM transactions WHERE idempotency_key = $1",
+        )
+        .bind(&cmd.idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let mut legacy_replay = false;
+        if let Some(row) = existing {
+            let existing_id: Uuid = row.get("id");
+            let existing_metadata: serde_json::Value = row.get("metadata");
+            match existing_metadata
+                .pointer("/revaluation/command_hash")
+                .and_then(|v| v.as_str())
+            {
+                Some(recorded) if recorded == command_hash.to_string() => {
+                    let entry_count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM entries WHERE transaction_id = $1",
+                    )
+                    .bind(existing_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    return Ok(PostedTransaction {
+                        transaction_id: existing_id,
+                        idempotency_key: cmd.idempotency_key.clone(),
+                        entry_count: entry_count.max(0) as usize,
+                        replayed: true,
+                    });
+                }
+                Some(_) => {
+                    return Err(LedgerError::Validation(format!(
+                        "idempotency key {} is already associated with a different payload",
+                        cmd.idempotency_key
+                    )));
+                }
+                None => legacy_replay = true,
+            }
+        }
+
+        let row = sqlx::query("SELECT metadata FROM transactions WHERE id = $1 FOR UPDATE")
             .bind(cmd.transaction_id)
             .fetch_optional(&mut **tx)
             .await?
@@ -2003,11 +2042,21 @@ impl LedgerRepository {
             .get("to_amount")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| LedgerError::Validation("FX metadata is missing to_amount".into()))?;
-        let old_rate = fx
+        let original_rate = fx
             .get("exchange_rate")
             .and_then(|v| v.as_str())
             .ok_or_else(|| LedgerError::Validation("FX metadata is missing exchange_rate".into()))?
             .to_string();
+        let old_rate = if legacy_replay {
+            original_rate.clone()
+        } else {
+            sqlx::query("SELECT basis_rate FROM fx_valuation_state WHERE transaction_id = $1")
+                .bind(cmd.transaction_id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .map(|row| row.get::<String, _>("basis_rate"))
+                .unwrap_or(original_rate)
+        };
         let to_currency = fx
             .get("to_currency")
             .and_then(|v| v.as_str())
@@ -2080,15 +2129,17 @@ impl LedgerRepository {
             serde_json::json!({})
         };
         if let Some(obj) = correction_metadata.as_object_mut() {
-            obj.insert(
-                "revaluation".to_string(),
-                serde_json::json!({
-                    "original_transaction_id": cmd.transaction_id,
-                    "old_rate": old_rate,
-                    "new_rate": cmd.new_rate,
-                    "delta": delta,
-                }),
-            );
+            let mut revaluation = serde_json::json!({
+                "original_transaction_id": cmd.transaction_id,
+                "old_rate": old_rate,
+                "new_rate": cmd.new_rate,
+                "delta": delta,
+            });
+            if !legacy_replay {
+                revaluation["command_hash"] =
+                    serde_json::Value::String(command_hash.to_string());
+            }
+            obj.insert("revaluation".to_string(), revaluation);
         }
 
         let description = if cmd.description.is_empty() {
@@ -2119,7 +2170,22 @@ impl LedgerRepository {
             ],
         };
 
-        self.post_transaction_tx(tx, &correction).await
+        let posted = self.post_transaction_tx(tx, &correction).await?;
+        if !legacy_replay {
+            sqlx::query(
+                r#"
+                INSERT INTO fx_valuation_state (transaction_id, basis_rate, updated_at)
+                VALUES ($1, $2, NOW())
+                ON CONFLICT (transaction_id) DO UPDATE
+                SET basis_rate = EXCLUDED.basis_rate, updated_at = NOW()
+                "#,
+            )
+            .bind(cmd.transaction_id)
+            .bind(&cmd.new_rate)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(posted)
     }
 
     pub async fn reverse_transaction(

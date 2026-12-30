@@ -101,7 +101,7 @@ Revalue an FX transaction:
 }
 ```
 
-Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency.
+Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the last committed valuation rate, tracked in `fx_valuation_state`.
 
 Reverse a transaction:
 ```json

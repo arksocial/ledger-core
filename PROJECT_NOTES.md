@@ -59,7 +59,7 @@ Stores a time-stamped exchange rate in `fx_rates` with base currency, quote curr
 
 ### `revalue_fx_transaction`
 
-Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency.
+Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency. Repeated revaluations apply only the incremental change since the last committed valuation rate, tracked in `fx_valuation_state` (migration 0014).
 
 ### `reverse_transaction`
 

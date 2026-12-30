@@ -55,3 +55,8 @@ Prioritized follow-ups:
 1. Run a controlled A/B comparison with the same code and workload at in-flight `1`, `8`, `16`, and `32`, measuring committed throughput and p50/p95/p99 latency, allocator contention, and resource use.
 2. Investigate the sequential consumer path and relay costs shown by the phase metrics, especially per-batch status updates and confirmation waits, without weakening ordering or fencing.
 3. Keep PR #25 separate from this benchmark record and do not merge it without explicit approval.
+
+## Delivery
+
+- Benchmark record: [PR #27](https://github.com/arksocial/ledger-core/pull/27) — open draft, head `5e43862`; no CI checks reported.
+- PR #25 remains separate and unmerged.

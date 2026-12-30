@@ -63,6 +63,8 @@ Post balanced transaction:
 }
 ```
 
+A journal may contain multiple entries for the same account. The engine aggregates those entries by account to validate the final net balance once, while preserving every supplied journal line and its order. Each entry's `balance_after` is an ordered intra-journal running projection; an intermediate projection can cross an account limit because journal lines are committed atomically. Only the final aggregate balance is persisted as the account's balance. The same rule applies to single posting and the repository batch API.
+
 Set an FX rate:
 ```json
 {

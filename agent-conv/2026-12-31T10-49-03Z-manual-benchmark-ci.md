@@ -17,8 +17,8 @@ The regular `ci.yml` full-e2e workflow is unchanged. The new benchmark workflow 
 - `cargo build --release --bin ledger-core` — **passed**.
 - `git diff --check` — **passed**.
 - The sandbox reset removed the earlier untracked draft; the latest PR #41 remote head `378c88b` was restored by fast-forward before recreating the workflow.
-- Regular GitHub Actions CI will be checked after pushing. The benchmark workflow itself will remain undispatched.
+- Regular GitHub Actions run [52951287129](https://github.com/arksocial/ledger-core/actions/runs/52951287129) — **passed**: Rust checks completed in 33s and full-e2e in 1m17s. GitHub lists only `ci.yml`; `benchmark.yml` is not yet on `main`. Since `workflow_dispatch` requires the default branch, manual dispatch becomes available after PR #41 is merged. No benchmark run was created or executed.
 
 ## Full final response
 
-Added a separate manual-only benchmark workflow to PR #41. It does not run on pushes or pull requests and no benchmark was executed. YAML, shell syntax, manual-trigger checks, the release engine build, and diff validation passed; regular CI will verify the pushed branch.
+Added a separate manual-only benchmark workflow to PR #41. It does not run on pushes or pull requests and no benchmark was executed. YAML, shell syntax, manual-trigger checks, the release engine build, diff validation, and regular full-e2e CI passed. GitHub only exposes `workflow_dispatch` workflows from the default branch, so the manual benchmark becomes dispatchable after PR #41 is merged to `main`; it is not currently dispatchable from the PR branch.

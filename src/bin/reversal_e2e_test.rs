@@ -8,6 +8,7 @@ use ledger_core::domain::{
     CreateAccountCmd, EntryInput, PostFxTransactionCmd, PostTransactionCmd,
     ReverseTransactionCmd,
 };
+use ledger_core::error::LedgerError;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -130,6 +131,87 @@ async fn main() -> anyhow::Result<()> {
 
     anyhow::ensure!(duplicate.replayed);
     anyhow::ensure!(duplicate.transaction_id == fx_reversal.transaction_id);
+
+    let legacy_original = repo
+        .post_transaction(&PostTransactionCmd {
+            idempotency_key: format!("reversal:legacy-original:{short_id}"),
+            currency: "USD".into(),
+            description: String::new(),
+            metadata: serde_json::json!({}),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: a.clone(),
+                    amount: 1,
+                },
+                EntryInput {
+                    account_code: b.clone(),
+                    amount: -1,
+                },
+            ],
+        })
+        .await?;
+    let legacy_candidate = repo
+        .post_transaction(&PostTransactionCmd {
+            idempotency_key: format!("reversal:legacy-candidate:{short_id}"),
+            currency: "USD".into(),
+            description: String::new(),
+            metadata: serde_json::json!({}),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: a.clone(),
+                    amount: -1,
+                },
+                EntryInput {
+                    account_code: b.clone(),
+                    amount: 1,
+                },
+            ],
+        })
+        .await?;
+    sqlx::query(
+        "INSERT INTO transaction_reversals (original_transaction_id, reversal_transaction_id) VALUES ($1, $2)",
+    )
+    .bind(legacy_original.transaction_id)
+    .bind(legacy_candidate.transaction_id)
+    .execute(&pool)
+    .await?;
+    let legacy_reverse_key = format!("reversal:legacy-unverified-reverse:{short_id}");
+    let legacy_error = repo
+        .reverse_transaction(&ReverseTransactionCmd {
+            idempotency_key: legacy_reverse_key.clone(),
+            transaction_id: legacy_original.transaction_id,
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .await
+        .expect_err("unverified legacy reversal must fail closed");
+    anyhow::ensure!(
+        matches!(
+            legacy_error,
+            LedgerError::ReversalProvenanceRequired {
+                original_transaction_id,
+                reversal_transaction_id,
+            } if original_transaction_id == legacy_original.transaction_id
+                && reversal_transaction_id == legacy_candidate.transaction_id
+        ),
+        "unexpected legacy reversal error: {legacy_error}"
+    );
+    let legacy_review: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM transaction_reversal_review WHERE original_transaction_id = $1)",
+    )
+    .bind(legacy_original.transaction_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(legacy_review, "unverified reversal must be recorded for review");
+    let legacy_reverse_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transactions WHERE idempotency_key = $1",
+    )
+    .bind(&legacy_reverse_key)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(legacy_reverse_count == 0, "unverified reversal must not post");
 
     println!("regular_reversal={}", regular_reversal.transaction_id);
     println!("fx_reversal={}", fx_reversal.transaction_id);

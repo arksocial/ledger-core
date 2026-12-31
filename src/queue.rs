@@ -21,14 +21,13 @@ use crate::db::LedgerRepository;
 use crate::domain::LedgerCommand;
 use crate::error::LedgerError;
 use crate::metrics::OperationalMetrics;
-use crate::resilience::{CircuitBreaker, WriterControl};
+use crate::resilience::CircuitBreaker;
 
 pub async fn run_single_writer(
     config: &Config,
     repo: LedgerRepository,
     metrics: Arc<OperationalMetrics>,
     breaker: CircuitBreaker,
-    writer_control: WriterControl,
 ) -> Result<(), LedgerError> {
     if !repo.is_fenced() {
         return Err(LedgerError::Validation(
@@ -57,7 +56,6 @@ pub async fn run_single_writer(
             repo.clone(),
             metrics.clone(),
             breaker.clone(),
-            writer_control.clone(),
         )
         .await
         {
@@ -187,7 +185,6 @@ async fn run_writer(
     repo: LedgerRepository,
     metrics: Arc<OperationalMetrics>,
     breaker: CircuitBreaker,
-    writer_control: WriterControl,
 ) -> Result<(), LedgerError> {
     let conn = Connection::connect(&config.amqp_url, ConnectionProperties::default()).await?;
     let channel: Channel = conn.create_channel().await?;
@@ -226,7 +223,7 @@ async fn run_writer(
             repo.acquire_writer_leadership().await?;
             last_heartbeat = Instant::now();
         }
-        if writer_control.is_paused() {
+        if repo.writer_paused().await? {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
@@ -261,7 +258,7 @@ async fn run_writer(
         let mut batch = vec![first];
 
         while batch.len() < batch_size {
-            if writer_control.is_paused() || breaker.is_open() {
+            if repo.writer_paused().await? || breaker.is_open() {
                 break;
             }
             match tokio::time::timeout(batch_timeout, consumer.next()).await {
@@ -284,7 +281,7 @@ async fn run_writer(
         }
         let fetch_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
 
-        if writer_control.is_paused() || breaker.is_open() {
+        if repo.writer_paused().await? || breaker.is_open() {
             for pending in &batch {
                 nack(&pending.delivery, true).await?;
             }
@@ -293,7 +290,7 @@ async fn run_writer(
 
         let mut pending_queue: VecDeque<PendingDelivery> = batch.into();
         while let Some(front) = pending_queue.front() {
-            if writer_control.is_paused() || breaker.is_open() {
+            if repo.writer_paused().await? || breaker.is_open() {
                 while let Some(pending) = pending_queue.pop_front() {
                     nack(&pending.delivery, true).await?;
                 }

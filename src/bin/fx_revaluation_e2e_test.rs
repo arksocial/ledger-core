@@ -2,12 +2,68 @@ use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
 
+use ledger_core::commands::{self, CommandEnvelope};
 use ledger_core::config::Config;
 use ledger_core::db::LedgerRepository;
 use ledger_core::domain::{
-    CreateAccountCmd, EntryInput, PostFxTransactionCmd, PostTransactionCmd,
+    CreateAccountCmd, EntryInput, LedgerCommand, PostFxTransactionCmd, PostTransactionCmd,
     RevalueFxTransactionCmd, ReverseTransactionCmd,
 };
+use ledger_core::error::LedgerError;
+
+async fn insert_legacy_fx(
+    pool: &sqlx::PgPool,
+    transaction_id: uuid::Uuid,
+    idempotency_key: &str,
+    metadata: serde_json::Value,
+    account_a: &str,
+    account_b: &str,
+) -> anyhow::Result<()> {
+    let balance_a: i64 = sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
+        .bind(account_a)
+        .fetch_one(pool)
+        .await?;
+    let balance_b: i64 = sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
+        .bind(account_b)
+        .fetch_one(pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO transactions (id, idempotency_key, description, metadata) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(transaction_id)
+    .bind(idempotency_key)
+    .bind("legacy transaction with unproven FX metadata")
+    .bind(metadata)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after) SELECT $1, id, 'IDR', 1, $3 FROM accounts WHERE code = $2",
+    )
+    .bind(transaction_id)
+    .bind(account_a)
+    .bind(balance_a + 1)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after) SELECT $1, id, 'IDR', -1, $3 FROM accounts WHERE code = $2",
+    )
+    .bind(transaction_id)
+    .bind(account_b)
+    .bind(balance_b - 1)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE accounts SET balance = balance + 1, version = version + 1 WHERE code = $1")
+        .bind(account_a)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE accounts SET balance = balance - 1, version = version + 1 WHERE code = $1")
+        .bind(account_b)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -100,6 +156,30 @@ async fn main() -> anyhow::Result<()> {
         "forged metadata must not create an FX correction registry row"
     );
 
+    let forged_original = repo
+        .post_transaction(&PostTransactionCmd {
+            idempotency_key: format!("fxreval:forged-original:{short_id}"),
+            currency: "IDR".into(),
+            description: "ordinary transaction with forged original FX metadata".into(),
+            metadata: serde_json::json!({ "fx": { "from_amount": 1000 } }),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: spoof_a.clone(),
+                    amount: 1,
+                },
+                EntryInput {
+                    account_code: spoof_b.clone(),
+                    amount: -1,
+                },
+            ],
+        })
+        .await;
+    anyhow::ensure!(
+        matches!(forged_original, Err(LedgerError::Validation(_))),
+        "ordinary transactions must not accept original FX metadata"
+    );
+
     let revalue = |key: String, new_rate: &str| RevalueFxTransactionCmd {
         idempotency_key: key,
         transaction_id: fx.transaction_id,
@@ -115,6 +195,128 @@ async fn main() -> anyhow::Result<()> {
             .fetch_one(pool)
             .await?)
     }
+
+    let legacy_id = uuid::Uuid::now_v7();
+    let legacy_key = format!("fxreval:legacy-forged-original:{short_id}");
+    let legacy_clearing = format!("{clearing_prefix}:IDR");
+    let legacy_metadata = serde_json::json!({
+        "fx": {
+            "provenance": "post_fx_transaction",
+            "from_amount": 1000,
+            "to_amount": 16_000_000,
+            "exchange_rate": "16000.00",
+            "to_currency": "IDR",
+            "to_account_code": fx_to.clone(),
+            "to_clearing_code": legacy_clearing
+        }
+    });
+    insert_legacy_fx(
+        &pool,
+        legacy_id,
+        &legacy_key,
+        legacy_metadata.clone(),
+        &spoof_a,
+        &spoof_b,
+    )
+    .await?;
+
+    let legacy_revalue_key = format!("fxreval:legacy-forged-revalue:{short_id}");
+    let legacy_error = repo
+        .revalue_fx_transaction(&RevalueFxTransactionCmd {
+            idempotency_key: legacy_revalue_key.clone(),
+            transaction_id: legacy_id,
+            new_rate: "16100.00".into(),
+            pnl_account_code: pnl.clone(),
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .await
+        .expect_err("unproven legacy FX metadata must fail closed");
+    anyhow::ensure!(
+        matches!(legacy_error, LedgerError::FxProvenanceRequired(id) if id == legacy_id),
+        "unexpected legacy provenance error: {legacy_error}"
+    );
+    let legacy_review: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM fx_transaction_provenance_review WHERE transaction_id = $1)",
+    )
+    .bind(legacy_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(legacy_review, "unproven legacy FX must be recorded for review");
+    let legacy_corrections: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fx_revaluation_corrections WHERE original_transaction_id = $1",
+    )
+    .bind(legacy_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(legacy_corrections == 0, "forged legacy FX must not be registered");
+    let legacy_revalue_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transactions WHERE idempotency_key = $1",
+    )
+    .bind(&legacy_revalue_key)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(legacy_revalue_count == 0, "failed provenance check must not post");
+
+    let queued_legacy_id = uuid::Uuid::now_v7();
+    let queued_legacy_key = format!("fxreval:legacy-forged-original-queued:{short_id}");
+    insert_legacy_fx(
+        &pool,
+        queued_legacy_id,
+        &queued_legacy_key,
+        legacy_metadata,
+        &spoof_a,
+        &spoof_b,
+    )
+    .await?;
+    let queued_revalue_key = format!("fxreval:legacy-forged-revalue-queued:{short_id}");
+    let queued_envelope = CommandEnvelope::new(LedgerCommand::RevalueFxTransaction(
+        RevalueFxTransactionCmd {
+            idempotency_key: queued_revalue_key.clone(),
+            transaction_id: queued_legacy_id,
+            new_rate: "16100.00".into(),
+            pnl_account_code: pnl.clone(),
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        },
+    ));
+    let queued_parsed = commands::parse_command(&serde_json::to_vec(&queued_envelope)?)?;
+    let queued_error = repo
+        .execute_command(&queued_parsed)
+        .await
+        .expect_err("queued unproven legacy FX metadata must fail closed");
+    anyhow::ensure!(
+        matches!(queued_error, LedgerError::FxProvenanceRequired(id) if id == queued_legacy_id),
+        "unexpected queued legacy provenance error: {queued_error}"
+    );
+    let queued_review: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM fx_transaction_provenance_review WHERE transaction_id = $1)",
+    )
+    .bind(queued_legacy_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(queued_review, "queued rejection must retain its review row");
+    let queued_receipt: String = sqlx::query_scalar(
+        "SELECT status FROM command_receipts WHERE command_id = $1",
+    )
+    .bind(queued_envelope.command_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(
+        queued_receipt == "failed_permanent",
+        "queued provenance rejection must commit a permanent receipt"
+    );
+    let queued_correction_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fx_revaluation_corrections WHERE original_transaction_id = $1",
+    )
+    .bind(queued_legacy_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(
+        queued_correction_count == 0,
+        "queued forged legacy FX must not be registered"
+    );
+    println!("queued_forged_legacy_review=ok");
 
     let r1_cmd = revalue(format!("fxreval:r1:{short_id}"), "16100.00");
     let r1 = repo.revalue_fx_transaction(&r1_cmd).await?;

@@ -145,6 +145,12 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(!drifted_a.reconciled, "drift should be detected");
     anyhow::ensure!(!drifted.reconciled, "report should fail reconciliation");
     anyhow::ensure!(drifted.totals.balanced, "entries should remain balanced");
+    sqlx::query("UPDATE accounts SET balance = balance - 1 WHERE code = $1")
+        .bind(&a)
+        .execute(&pool)
+        .await?;
+    let restored = reports::trial_balance(&pool, "XXX").await?;
+    anyhow::ensure!(restored.reconciled, "drift fixture should be cleaned up");
 
     let snapshot_account = format!("user:trial:snapshot:{short_id}");
     repo.create_account(&CreateAccountCmd {
@@ -180,6 +186,37 @@ async fn main() -> anyhow::Result<()> {
         .bind(&snapshot_account)
         .execute(&pool)
         .await?;
+
+    let transaction_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM transactions ORDER BY created_at LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let account_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE code = $1")
+        .bind(&a)
+        .fetch_one(&pool)
+        .await?;
+    let mut guard_tx = pool.begin().await?;
+    let mismatch_result = sqlx::query(
+        "INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after) VALUES ($1, $2, 'EUR', 1, 0)",
+    )
+    .bind(transaction_id)
+    .bind(account_id)
+    .execute(&mut *guard_tx)
+    .await;
+    guard_tx.rollback().await?;
+    anyhow::ensure!(
+        mismatch_result.is_err(),
+        "database must reject entry/account currency mismatches"
+    );
+
+    let mut truncate_tx = pool.begin().await?;
+    let truncate_result = sqlx::query("TRUNCATE entries").execute(&mut *truncate_tx).await;
+    truncate_tx.rollback().await?;
+    anyhow::ensure!(
+        truncate_result.is_err(),
+        "database must prevent truncation of immutable entries"
+    );
 
     assert_eq!(reports::normalize_currency(" usd ").as_deref(), Some("USD"));
     assert!(reports::normalize_currency("US").is_none());

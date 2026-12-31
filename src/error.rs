@@ -1,9 +1,22 @@
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
     #[error("validation error: {0}")]
     Validation(String),
+
+    #[error("FX transaction provenance requires review: {0}")]
+    FxProvenanceRequired(Uuid),
+
+    #[error("FX revaluation correction provenance requires review: {0}")]
+    FxCorrectionProvenanceRequired(Uuid),
+
+    #[error("transaction reversal provenance requires review: {original_transaction_id} -> {reversal_transaction_id}")]
+    ReversalProvenanceRequired {
+        original_transaction_id: Uuid,
+        reversal_transaction_id: Uuid,
+    },
 
     #[error("account not found: {0}")]
     AccountNotFound(String),
@@ -67,6 +80,9 @@ impl LedgerError {
         matches!(
             self,
             Self::Validation(_)
+                | Self::FxProvenanceRequired(_)
+                | Self::FxCorrectionProvenanceRequired(_)
+                | Self::ReversalProvenanceRequired { .. }
                 | Self::AccountNotFound(_)
                 | Self::AccountFrozen(_)
                 | Self::AccountClosed(_)

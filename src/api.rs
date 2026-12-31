@@ -16,7 +16,7 @@ use crate::db::LedgerRepository;
 use crate::metrics::OperationalMetrics;
 use crate::reconciliation;
 use crate::reports;
-use crate::resilience::{CircuitBreaker, WriterControl};
+use crate::resilience::CircuitBreaker;
 
 pub async fn run(
     addr: &str,
@@ -124,7 +124,6 @@ pub struct AdminContext {
     pub intake_breaker: CircuitBreaker,
     pub relay_breaker: CircuitBreaker,
     pub consumer_breaker: CircuitBreaker,
-    pub writer_control: WriterControl,
     pub intake_tx: tokio::sync::mpsc::Sender<IntakeItem>,
     pub amqp_url: String,
     pub exchange: String,
@@ -312,7 +311,7 @@ async fn route(
 ) -> anyhow::Result<(u16, serde_json::Value)> {
     match (method, path) {
         ("POST", "/commands") => {
-            if admin_context.writer_control.is_paused() || admin_context.intake_breaker.is_open() {
+            if repo.writer_paused().await? || admin_context.intake_breaker.is_open() {
                 return Ok((
                     503,
                     serde_json::json!({ "error": "command intake paused" }),
@@ -352,7 +351,7 @@ async fn route(
         }
         ("POST", "/commands/batch") => {
             const MAX_API_BATCH_SIZE: usize = 500;
-            if admin_context.writer_control.is_paused() || admin_context.intake_breaker.is_open() {
+            if repo.writer_paused().await? || admin_context.intake_breaker.is_open() {
                 return Ok((
                     503,
                     serde_json::json!({ "error": "command intake paused" }),
@@ -398,7 +397,7 @@ async fn route(
             let relay = admin_context.relay_breaker.snapshot();
             let consumer = admin_context.consumer_breaker.snapshot();
             let any_open = intake.state == "open" || relay.state == "open" || consumer.state == "open";
-            let status = if admin_context.writer_control.is_paused() {
+            let status = if repo.writer_paused().await? {
                 "paused"
             } else if any_open {
                 "degraded"
@@ -409,7 +408,7 @@ async fn route(
                 200,
                 serde_json::json!({
                     "status": status,
-                    "writer_paused": admin_context.writer_control.is_paused(),
+                    "writer_paused": repo.writer_paused().await?,
                     "circuit_breakers": {
                         "intake": intake,
                         "relay": relay,
@@ -447,7 +446,7 @@ async fn route(
                     "dlq": queue_metrics.dlq,
                     "operational": admin_context.metrics.snapshot(),
                     "failsafe": {
-                        "writer_paused": admin_context.writer_control.is_paused(),
+                        "writer_paused": repo.writer_paused().await?,
                         "circuit_breakers": {
                             "intake": admin_context.intake_breaker.snapshot(),
                             "relay": admin_context.relay_breaker.snapshot(),
@@ -475,7 +474,7 @@ async fn route(
             }
             let reconciliation = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                reconciliation::check_once(repo, &admin_context.writer_control),
+                reconciliation::check_once(repo),
             )
             .await;
             match reconciliation {
@@ -491,7 +490,7 @@ async fn route(
                     .await;
                     match broker_health {
                         Ok(Ok(health)) if health.queue.consumers > 0 => {
-                            admin_context.writer_control.resume();
+                            repo.resume_writer("operator confirmed reconciliation").await?;
                             admin_context.intake_breaker.record_success();
                             admin_context.relay_breaker.record_success();
                             admin_context.consumer_breaker.record_success();
@@ -613,12 +612,20 @@ async fn route(
             Ok((200, serde_json::to_value(report)?))
         }
         ("GET", "/fx-rates") => {
-            let base = query_param(query, "base")
-                .ok_or_else(|| anyhow::anyhow!("missing base query parameter"))?
-                .to_ascii_uppercase();
-            let quote = query_param(query, "quote")
-                .ok_or_else(|| anyhow::anyhow!("missing quote query parameter"))?
-                .to_ascii_uppercase();
+            let Some(base) = query_param(query, "base").and_then(reports::normalize_currency)
+            else {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "base must be a 3-letter ISO code" }),
+                ));
+            };
+            let Some(quote) = query_param(query, "quote").and_then(reports::normalize_currency)
+            else {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "quote must be a 3-letter ISO code" }),
+                ));
+            };
             let rows = sqlx::query(
                 r#"
                 SELECT base_currency, quote_currency, rate::text AS rate, source, effective_at
@@ -748,8 +755,15 @@ async fn route(
             }
         }
         ("GET", path) if path.starts_with("/transactions/") => {
-            let id = Uuid::parse_str(&path["/transactions/".len()..])
-                .map_err(|_| anyhow::anyhow!("invalid transaction id"))?;
+            let id = match Uuid::parse_str(&path["/transactions/".len()..]) {
+                Ok(id) => id,
+                Err(_) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "invalid transaction id" }),
+                    ));
+                }
+            };
             let row = sqlx::query(
                 r#"
                 SELECT id, idempotency_key, description, metadata, created_at
@@ -845,4 +859,49 @@ async fn write_response(
         stream.shutdown().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::*;
+    use crate::metrics::OperationalMetrics;
+
+    #[tokio::test]
+    async fn invalid_api_inputs_return_bad_requests() -> anyhow::Result<()> {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://ledger@127.0.0.1:1/postgres")?;
+        let repo = LedgerRepository::new_unfenced(pool);
+        let (intake_tx, _intake_rx) = tokio::sync::mpsc::channel(1);
+        let context = AdminContext {
+            replay_lock: Arc::new(tokio::sync::Mutex::new(())),
+            metrics: Arc::new(OperationalMetrics::default()),
+            intake_breaker: CircuitBreaker::new(1, Duration::from_secs(1)),
+            relay_breaker: CircuitBreaker::new(1, Duration::from_secs(1)),
+            consumer_breaker: CircuitBreaker::new(1, Duration::from_secs(1)),
+            intake_tx,
+            amqp_url: String::new(),
+            exchange: String::new(),
+            queue: String::new(),
+            dlq: String::new(),
+        };
+
+        let (status, _) = route("GET", "/fx-rates", "", &[], None, &repo, &context).await?;
+        assert_eq!(status, 400);
+        let (status, _) = route(
+            "GET",
+            "/transactions/not-a-uuid",
+            "",
+            &[],
+            None,
+            &repo,
+            &context,
+        )
+        .await?;
+        assert_eq!(status, 400);
+        Ok(())
+    }
 }

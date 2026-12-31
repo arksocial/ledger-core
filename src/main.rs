@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use ledger_core::config::Config;
 use ledger_core::db::LedgerRepository;
 use ledger_core::metrics::OperationalMetrics;
-use ledger_core::resilience::{CircuitBreaker, WriterControl};
+use ledger_core::resilience::CircuitBreaker;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -55,25 +55,17 @@ async fn main() -> anyhow::Result<()> {
     let intake_breaker = new_breaker();
     let relay_breaker = new_breaker();
     let consumer_breaker = new_breaker();
-    let writer_control = WriterControl::default();
     let relay_config = config.clone();
     let relay_repo = repo.clone();
-    let relay_control = writer_control.clone();
     let relay_task_breaker = relay_breaker.clone();
     tokio::spawn(async move {
-        outbox::run_relay(relay_config, relay_repo, relay_control, relay_task_breaker).await;
+        outbox::run_relay(relay_config, relay_repo, relay_task_breaker).await;
     });
     if config.reconciliation_enabled {
         let reconciliation_repo = repo.clone();
-        let reconciliation_control = writer_control.clone();
         let reconciliation_interval = Duration::from_millis(config.reconciliation_interval_ms);
         tokio::spawn(async move {
-            reconciliation::run(
-                reconciliation_repo,
-                reconciliation_control,
-                reconciliation_interval,
-            )
-            .await;
+            reconciliation::run(reconciliation_repo, reconciliation_interval).await;
         });
     }
 
@@ -109,7 +101,6 @@ async fn main() -> anyhow::Result<()> {
             intake_breaker: intake_breaker.clone(),
             relay_breaker: relay_breaker.clone(),
             consumer_breaker: consumer_breaker.clone(),
-            writer_control: writer_control.clone(),
             intake_tx,
             amqp_url: config.amqp_url.clone(),
             exchange: config.exchange_name.clone(),
@@ -135,7 +126,6 @@ async fn main() -> anyhow::Result<()> {
             repo.clone(),
             writer_metrics,
             consumer_breaker,
-            writer_control,
         ) => res.map_err(Into::into),
         _ = tokio::signal::ctrl_c() => {
             info!("shutdown signal received, exiting cleanly");

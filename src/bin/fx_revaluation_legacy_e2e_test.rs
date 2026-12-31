@@ -115,6 +115,15 @@ async fn registered(pool: &sqlx::PgPool, transaction_id: Uuid) -> anyhow::Result
     .await?)
 }
 
+async fn verified(pool: &sqlx::PgPool, transaction_id: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT provenance_verified FROM fx_revaluation_corrections WHERE correction_transaction_id = $1",
+    )
+    .bind(transaction_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 async fn review_requested(pool: &sqlx::PgPool, transaction_id: Uuid) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM fx_revaluation_correction_review WHERE correction_transaction_id = $1)",
@@ -162,23 +171,27 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     }
     let clearing_prefix = format!("fx:fxlegacy:{short_id}");
-    let fx = repo
-        .post_fx_transaction(&PostFxTransactionCmd {
-            idempotency_key: format!("fxlegacy:fx:{short_id}"),
-            from_account_code: from,
-            from_currency: "USD".into(),
-            from_amount: 1000,
-            to_account_code: to.clone(),
-            to_currency: "IDR".into(),
-            to_amount: 16_000_000,
-            exchange_rate: "16000.00".into(),
-            fee_amount: 0,
-            fee_account_code: None,
-            clearing_prefix: clearing_prefix.clone(),
-            description: String::new(),
-            metadata: serde_json::json!({}),
-        })
-        .await?;
+    let fx_cmd = PostFxTransactionCmd {
+        idempotency_key: format!("fxlegacy:fx:{short_id}"),
+        from_account_code: from,
+        from_currency: "USD".into(),
+        from_amount: 1000,
+        to_account_code: to.clone(),
+        to_currency: "IDR".into(),
+        to_amount: 16_000_000,
+        exchange_rate: "16000.00".into(),
+        fee_amount: 0,
+        fee_account_code: None,
+        clearing_prefix: clearing_prefix.clone(),
+        description: String::new(),
+        metadata: serde_json::json!({}),
+    };
+    let fx_envelope = CommandEnvelope {
+        command_id: Uuid::now_v7(),
+        command: LedgerCommand::PostFxTransaction(fx_cmd.clone()),
+    };
+    let fx = repo.post_fx_transaction(&fx_cmd).await?;
+    record_receipt(&repo, &pool, &fx_envelope, &fx, false).await?;
     let clearing = format!("{clearing_prefix}:IDR");
 
     let valid = post_legacy_correction(
@@ -265,10 +278,33 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    let mut correction_migrator = sqlx::migrate::Migrator::new(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations"
+    )))
+    .await?;
+    let correction_migrations = correction_migrator
+        .migrations
+        .iter()
+        .filter(|migration| migration.version < 16)
+        .cloned()
+        .collect::<Vec<_>>();
+    correction_migrator.migrations = Cow::Owned(correction_migrations);
+    correction_migrator.run(&pool).await?;
+    sqlx::query(
+        "INSERT INTO fx_revaluation_corrections (correction_transaction_id, original_transaction_id, old_rate, new_rate, delta) VALUES ($1, $2, '16100.00', '16200.00', 100000)",
+    )
+    .bind(forged.transaction_id)
+    .bind(fx.transaction_id)
+    .execute(&pool)
+    .await?;
+
     repo.run_migrations().await?;
 
     anyhow::ensure!(registered(&pool, valid.transaction_id).await?);
-    anyhow::ensure!(!registered(&pool, forged.transaction_id).await?);
+    anyhow::ensure!(verified(&pool, valid.transaction_id).await?);
+    anyhow::ensure!(registered(&pool, forged.transaction_id).await?);
+    anyhow::ensure!(!verified(&pool, forged.transaction_id).await?);
     anyhow::ensure!(!registered(&pool, replayed.transaction_id).await?);
     anyhow::ensure!(!registered(&pool, oversized.transaction_id).await?);
     anyhow::ensure!(!review_requested(&pool, valid.transaction_id).await?);
@@ -281,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
     .fetch_one(&pool)
     .await?;
     anyhow::ensure!(
-        registered_count == 1,
+        registered_count == 2,
         "unexpected registry count {registered_count}"
     );
 
@@ -305,7 +341,7 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(revaluation.get("delta").unwrap().as_i64().unwrap() == 100_000);
     anyhow::ensure!(registered(&pool, next.transaction_id).await?);
 
-    println!("legacy_provenance_backfill=ok valid_registered=true forged_registered=false replayed_registered=false oversized_registered=false");
+    println!("legacy_provenance_backfill=ok valid_verified=true forged_unverified=true replayed_registered=false oversized_registered=false");
     println!("legacy_provenance_review=ok forged_review=true replayed_review=true");
     println!("post_backfill_basis=16100.00 delta=100000");
     Ok(())

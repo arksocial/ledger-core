@@ -10,7 +10,6 @@ use ledger_core::db::LedgerRepository;
 use ledger_core::domain::{CreateAccountCmd, EntryInput, LedgerCommand, PostTransactionCmd};
 use ledger_core::error::LedgerError;
 use ledger_core::reconciliation;
-use ledger_core::resilience::WriterControl;
 
 fn parsed_envelope(envelope: &CommandEnvelope) -> anyhow::Result<ParsedCommand> {
     Ok(commands::parse_command(&serde_json::to_vec(envelope)?)?)
@@ -227,27 +226,41 @@ async fn main() -> anyhow::Result<()> {
         .bind(&account_a)
         .execute(&pool)
         .await?;
-    let control = WriterControl::default();
-    let clean = reconciliation::check_once(&repo, &control).await?;
+    let clean = reconciliation::check_once(&repo).await?;
     anyhow::ensure!(!clean, "drift should make reconciliation unclean");
-    anyhow::ensure!(control.is_paused(), "drift should pause the writer");
+    anyhow::ensure!(repo.writer_paused().await?, "drift should pause the writer");
     sqlx::query("UPDATE accounts SET balance = balance - 1 WHERE code = $1")
         .bind(&account_a)
         .execute(&pool)
         .await?;
-    control.resume();
+    repo.resume_writer("test cleanup").await?;
+    anyhow::ensure!(!repo.writer_paused().await?, "test cleanup should resume the writer");
 
     let unavailable_pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(100))
         .connect_lazy("postgres://ledger:ledger@127.0.0.1:1/invalid")?;
     let unavailable_repo = LedgerRepository::new_unfenced(unavailable_pool);
-    let unavailable_control = WriterControl::default();
-    let unavailable_result = reconciliation::check_once(&unavailable_repo, &unavailable_control).await;
+    let unavailable_result = reconciliation::check_once(&unavailable_repo).await;
     anyhow::ensure!(unavailable_result.is_err(), "unavailable reconciliation should fail");
+
+    let fenced = LedgerRepository::new_fenced(pool.clone(), Duration::from_secs(30));
+    fenced.acquire_writer_leadership().await?;
+    let fenced_account = format!("failsafe:fenced:{run_id}");
+    let fenced_cmd = CreateAccountCmd {
+        code: fenced_account,
+        currency: "ZZZ".into(),
+        allow_negative: true,
+    };
+    fenced.pause_writer("test pause").await?;
+    let paused_result = fenced.create_account(&fenced_cmd).await;
     anyhow::ensure!(
-        unavailable_control.is_paused(),
-        "failed reconciliation must pause the writer"
+        matches!(paused_result, Err(LedgerError::Transient(_))),
+        "paused fenced writer must not commit"
     );
+    fenced.resume_writer("test resume").await?;
+    fenced.create_account(&fenced_cmd).await?;
+    fenced.release_writer_leadership().await?;
+    anyhow::ensure!(!repo.writer_paused().await?, "test resume should clear failsafe state");
 
     println!("outbox_idempotency=ok");
     println!("receipt_replay=ok");

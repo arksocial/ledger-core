@@ -6,7 +6,9 @@ use uuid::Uuid;
 use ledger_core::commands::{self, CommandEnvelope, ParsedCommand};
 use ledger_core::config::Config;
 use ledger_core::db::LedgerRepository;
-use ledger_core::domain::{CreateAccountCmd, EntryInput, LedgerCommand, PostTransactionCmd};
+use ledger_core::domain::{
+    CreateAccountCmd, EntryInput, HoldFundsCmd, LedgerCommand, PostTransactionCmd,
+};
 use ledger_core::error::LedgerError;
 
 fn post(
@@ -333,6 +335,98 @@ async fn main() -> anyhow::Result<()> {
         receipt_status(&pool, duplicate_second.command_id).await? == "succeeded"
     );
     println!("batch_same_key_idempotency=ok");
+
+    let held_account = format!("consumer-batch:held:{run_id}");
+    let held_peer = format!("consumer-batch:held-peer:{run_id}");
+    let held_funding = format!("consumer-batch:held-funding:{run_id}");
+    for code in [&held_account, &held_peer, &held_funding] {
+        repo.create_account(&CreateAccountCmd {
+            code: code.clone(),
+            currency: "USD".into(),
+            allow_negative: true,
+        })
+        .await?;
+    }
+    repo.post_transaction(&post(
+        format!("consumer-batch:held-seed:{run_id}"),
+        &held_funding,
+        &held_account,
+        -1_000,
+        1_000,
+    ))
+    .await?;
+    repo.hold_funds(&HoldFundsCmd {
+        idempotency_key: format!("consumer-batch:held-reserve:{run_id}"),
+        account_code: held_account.clone(),
+        amount: 800,
+    })
+    .await?;
+    let invalid_held = envelope(post(
+        format!("consumer-batch:invalid-held:{run_id}"),
+        &held_account,
+        &held_peer,
+        -300,
+        300,
+    ));
+    let valid_after_held = envelope(post(
+        format!("consumer-batch:valid-after-held:{run_id}"),
+        &held_funding,
+        &held_peer,
+        -50,
+        50,
+    ));
+    let held_results = repo
+        .execute_post_transaction_batch(&[parsed(&invalid_held)?, parsed(&valid_after_held)?])
+        .await?;
+    anyhow::ensure!(held_results.len() == 2, "held batch result count mismatch");
+    anyhow::ensure!(
+        matches!(&held_results[0], Err(LedgerError::InsufficientFunds { .. })),
+        "held debit must be isolated as insufficient funds"
+    );
+    anyhow::ensure!(
+        matches!(&held_results[1], Ok(execution) if !execution.replayed),
+        "valid command after held failure must commit"
+    );
+    anyhow::ensure!(balance(&pool, &held_account).await? == 1_000);
+    anyhow::ensure!(balance(&pool, &held_peer).await? == 50);
+    anyhow::ensure!(balance(&pool, &held_funding).await? == -1_050);
+    anyhow::ensure!(
+        receipt_status(&pool, invalid_held.command_id).await? == "failed_permanent"
+    );
+    anyhow::ensure!(
+        receipt_status(&pool, valid_after_held.command_id).await? == "succeeded"
+    );
+    println!("batch_held_funds_isolation=ok");
+
+    let forged_key = format!("consumer-batch:forged-metadata:{run_id}");
+    let mut forged_cmd = post(
+        forged_key.clone(),
+        &account_a,
+        &account_b,
+        -1,
+        1,
+    );
+    forged_cmd.metadata = serde_json::json!({
+        "fx": { "provenance": "post_fx_transaction" }
+    });
+    let forged = envelope(forged_cmd);
+    let forged_results = repo
+        .execute_post_transaction_batch(&[parsed(&forged)?])
+        .await?;
+    anyhow::ensure!(forged_results.len() == 1, "forged batch result count mismatch");
+    anyhow::ensure!(
+        matches!(&forged_results[0], Err(LedgerError::Validation(_))),
+        "batch must reject forged FX metadata"
+    );
+    anyhow::ensure!(
+        transaction_count(&pool, &forged_key).await? == 0,
+        "forged batch metadata must not post a transaction"
+    );
+    anyhow::ensure!(
+        receipt_status(&pool, forged.command_id).await? == "failed_permanent",
+        "forged batch command must have a permanent receipt"
+    );
+    println!("batch_forged_metadata_rejected=ok");
 
     let create = CommandEnvelope::new(LedgerCommand::CreateAccount(CreateAccountCmd {
         code: format!("consumer-batch:not-allowed:{run_id}"),

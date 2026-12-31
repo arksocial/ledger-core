@@ -14,7 +14,7 @@ API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> Postgr
 
 - The engine runs database migrations at startup.
 - The default RabbitMQ prefetch is `1`, preserving strict sequential processing. When prefetch is greater than `1`, the consumer can collect up to `min(prefetch, 1000)` consecutive regular `post_transaction` deliveries within `CONSUMER_BATCH_TIMEOUT_MS` (default `10` ms) and commit them in one outer database transaction.
-- The singleton `writer_leadership` row elects one lease holder across processes. Fenced write transactions revalidate that owner and lease when they start and again immediately before commit while holding the row lock; takeovers advance the fencing token.
+- The singleton `writer_leadership` row elects one lease holder across processes. Fenced write transactions revalidate that owner and lease when they start and again immediately before commit while holding the row lock; takeovers advance the fencing token. The shared `writer_failsafe` row persists reconciliation pause state and is checked at transaction start and commit.
 - `LedgerRepository::new` enables fencing by default. `new_unfenced` is reserved for isolated tests and benchmarks and bypasses leader election; it is not a production writer mode. Drain old unfenced consumers before upgrading, and keep isolated unfenced workloads on a separate database with no active engine.
 - Single and mixed-command deliveries execute one command per database transaction with receipt tracking. Regular-post batches retain per-command savepoints, receipts, idempotency checks, and ordered results inside the outer batch transaction.
 - The repository batch API remains available for benchmarks and direct callers. The durable consumer uses its bounded regular-post batch executor when batching is enabled.
@@ -59,15 +59,15 @@ Stores a time-stamped exchange rate in `fx_rates` with base currency, quote curr
 
 ### `revalue_fx_transaction`
 
-Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived on read from the original rate plus active correction rate transitions in the immutable `fx_revaluation_corrections` registry (migration 0015); a recursive reversal walk determines which corrections are active. Only the revaluation path writes registry rows. Migration 0015 backfills legacy corrections after validating their rates, deltas, original FX transaction, currencies, journal shape, and a successful non-replay revaluation receipt bound to the correction id and idempotency key. Outbox rows are not required for legacy broker commands. Correction-shaped rows without durable provenance are excluded and recorded in `fx_revaluation_correction_review` for manual review; metadata and journal shape alone are not correction identity. `fx_valuation_state` (migration 0014) remains for compatibility but is not read or written. Existing per-correction rounding is preserved; the basis is transition state rather than a balance-derived rate.
+Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived on read from the original rate plus active verified correction rate transitions in the immutable `fx_revaluation_corrections` registry (migration 0015); a recursive reversal walk determines which corrections are active. Only the revaluation path writes new registry rows. Migration 0015 backfills legacy corrections after validating their rates, deltas, original FX transaction, currencies, journal shape, and a successful non-replay revaluation receipt bound to the correction id and idempotency key. Outbox rows are not required for legacy broker commands. Migration 0016 marks existing registry rows verified only with durable provenance for both the original FX transaction and the correction; new direct FX posts use a server-controlled `fx_provenance_verified` flag rather than trusting metadata. Unverified legacy FX, correction, and reversal rows fail closed and are recorded in review tables for manual review. Metadata and journal shape alone are not correction identity. `fx_valuation_state` (migration 0014) remains for compatibility but is not read or written. Existing per-correction rounding is preserved; the basis is transition state rather than a balance-derived rate.
 
 ### `reverse_transaction`
 
-Reverses any existing transaction by posting an atomic correction that negates the original entries. The correction metadata links to the original transaction, and attempting to reverse the same transaction again returns the existing reversal. Revaluation corrections and reversals of them are supported through the correction registry rather than caller-controlled metadata; reversing a correction toggles its contribution to the derived basis, and reversing that reversal toggles it back. Replay checks are repeated after locking the original FX transaction so concurrent reversals cannot both post. Legacy reversal replays remain idempotent, and original FX transaction reversal behavior is unchanged.
+Reverses any existing transaction by posting an atomic correction that negates the original entries. The correction metadata links to the original transaction, and attempting to reverse the same transaction again returns the existing verified reversal. Revaluation corrections and reversals of them are supported through the correction registry rather than caller-controlled metadata; reversing a correction toggles its contribution to the derived basis, and reversing that reversal toggles it back. Replay checks are repeated after locking the original FX transaction so concurrent reversals cannot both post. New reversals are provenance-verified; unverified legacy reversal replay or classification fails closed and is recorded for manual review. Original FX transaction reversal behavior is unchanged when provenance is verified.
 
 ## Database Model
 
-The schema has six main tables:
+The schema includes these ledger, durability, and coordination tables:
 
 - `accounts`: account identity, ISO currency, minor-unit balance, overdraft flag, and optimistic `version`.
 - `transactions`: immutable journal header with a unique `idempotency_key`, payload hash for new records, and JSONB metadata.
@@ -79,8 +79,10 @@ The schema has six main tables:
 - `fx_valuation_state`: legacy basis table retained by migration 0014; current revaluation derives basis from correction history instead.
 - `fund_holds`: idempotent fund reservations with held/released states and payload hash for new records.
 - `writer_leadership`: singleton owner, fencing token, lease expiry, and heartbeat used for cross-process writer exclusion.
+- `writer_failsafe`: shared database-backed reconciliation pause state checked by fenced writers.
+- `fx_transaction_provenance_review` and `transaction_reversal_review`: manual-review records for legacy rows without durable provenance.
 
-Deferred database triggers also require every transaction to have entries and each transaction/currency group to sum to zero, including direct entry inserts in later transactions.
+Deferred database triggers also require every transaction to have entries and each transaction/currency group to sum to zero, including direct entry inserts in later transactions. Migration 0017 enforces entry/account currency agreement on inserts and prevents truncation of immutable transactions and entries.
 
 Important invariants:
 
@@ -164,7 +166,7 @@ Important variables:
 - `src/db.rs` — PostgreSQL repository, leadership/fencing, transaction-scoped command execution, outbox, receipts, and retries
 - `src/queue.rs` — RabbitMQ topology, election loop, bounded consumer batching, reconnecting fenced writer, retry, and circuit-breaker flow
 - `src/outbox.rs` — confirmed transactional-outbox relay
-- `src/resilience.rs` — circuit breaker and writer pause controls
+- `src/resilience.rs` — circuit breakers; shared writer failsafe controls live in `src/db.rs` and `src/reconciliation.rs`
 - `src/reconciliation.rs` — scheduled drift checks and writer pause
 - `src/metrics.rs` — process-local operational counters and latency snapshots
 - `src/reports.rs` — read-only trial-balance and reconciliation reports
@@ -182,7 +184,7 @@ Important variables:
 - `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
 - `bench_e2e_rmq` — publishes account setup, seed data, and mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
-- `fx_revaluation_legacy_e2e_test` — verifies pre-0015 receipt-provenanced backfill, forged/replayed/oversized row exclusion, review records, and post-backfill basis derivation.
+- `fx_revaluation_legacy_e2e_test` — verifies pre-0015 receipt-provenanced backfill, forged/replayed/oversized row exclusion, old unverified registry-row exclusion, review records, and post-backfill basis derivation.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
 - `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.

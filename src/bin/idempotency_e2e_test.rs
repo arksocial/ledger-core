@@ -243,5 +243,93 @@ async fn main() -> anyhow::Result<()> {
     );
     println!("reversal_payload_binding=ok");
 
+    let concurrent_post = transaction(
+        format!("idem:concurrent-post:{short_id}"),
+        vec![entry(a.clone(), -10), entry(b.clone(), 10)],
+    );
+    let (first_post, second_post) = tokio::join!(
+        repo.post_transaction(&concurrent_post),
+        repo.post_transaction(&concurrent_post)
+    );
+    let first_post = first_post?;
+    let second_post = second_post?;
+    anyhow::ensure!(
+        first_post.replayed != second_post.replayed,
+        "concurrent duplicate posts must produce one posting and one replay"
+    );
+    anyhow::ensure!(
+        first_post.transaction_id == second_post.transaction_id,
+        "concurrent duplicate posts must return the same transaction"
+    );
+    anyhow::ensure!(
+        transaction_count(&pool, &concurrent_post.idempotency_key).await? == 1,
+        "concurrent duplicate posts must commit once"
+    );
+    println!("concurrent_post_replay=ok");
+
+    let concurrent_original = repo
+        .post_transaction(&transaction(
+            format!("idem:concurrent-original:{short_id}"),
+            vec![entry(a.clone(), 25), entry(b.clone(), -25)],
+        ))
+        .await?;
+    let reverse_a = ReverseTransactionCmd {
+        idempotency_key: format!("idem:concurrent-reverse-a:{short_id}"),
+        transaction_id: concurrent_original.transaction_id,
+        description: String::new(),
+        metadata: serde_json::json!({}),
+    };
+    let reverse_b = ReverseTransactionCmd {
+        idempotency_key: format!("idem:concurrent-reverse-b:{short_id}"),
+        transaction_id: concurrent_original.transaction_id,
+        description: String::new(),
+        metadata: serde_json::json!({}),
+    };
+    let (first_reversal, second_reversal) = tokio::join!(
+        repo.reverse_transaction(&reverse_a),
+        repo.reverse_transaction(&reverse_b)
+    );
+    let first_reversal = first_reversal?;
+    let second_reversal = second_reversal?;
+    anyhow::ensure!(
+        first_reversal.replayed != second_reversal.replayed,
+        "concurrent ordinary reversals must produce one posting and one replay"
+    );
+    anyhow::ensure!(
+        first_reversal.transaction_id == second_reversal.transaction_id,
+        "concurrent ordinary reversals must return the same transaction"
+    );
+    let reversal_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transaction_reversals WHERE original_transaction_id = $1",
+    )
+    .bind(concurrent_original.transaction_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(reversal_count == 1, "ordinary reversal must be committed once");
+    println!("concurrent_reversal_replay=ok");
+
+    let hold = HoldFundsCmd {
+        idempotency_key: format!("idem:concurrent-hold:{short_id}"),
+        account_code: a.clone(),
+        amount: 10,
+    };
+    let held_before: i64 = sqlx::query_scalar("SELECT held_balance FROM accounts WHERE code = $1")
+        .bind(&a)
+        .fetch_one(&pool)
+        .await?;
+    let (first_hold, second_hold) = tokio::join!(repo.hold_funds(&hold), repo.hold_funds(&hold));
+    let first_hold = first_hold?;
+    let second_hold = second_hold?;
+    anyhow::ensure!(first_hold == second_hold, "concurrent holds must return one hold ID");
+    let held_after: i64 = sqlx::query_scalar("SELECT held_balance FROM accounts WHERE code = $1")
+        .bind(&a)
+        .fetch_one(&pool)
+        .await?;
+    anyhow::ensure!(
+        held_after == held_before + 10,
+        "concurrent duplicate holds must reserve funds once"
+    );
+    println!("concurrent_hold_replay=ok");
+
     Ok(())
 }

@@ -11,9 +11,9 @@ API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-w
                                                                   transient failure -> bounded retry
 ```
 
-The engine election is backed by the PostgreSQL `writer_leadership` row. Only the current lease holder consumes commands, and every fenced ledger mutation revalidates ownership while holding the leadership row lock through commit. The outbox relay uses a PostgreSQL advisory lock so only one relay instance publishes at a time; additional instances stand by.
+The engine election is backed by the PostgreSQL `writer_leadership` row. Only the current lease holder consumes commands, and every fenced ledger mutation revalidates ownership while holding the leadership row lock through commit. The shared `writer_failsafe` row persists reconciliation pause state across instances and is checked again at commit. The outbox relay uses a PostgreSQL advisory lock so only one relay instance publishes at a time; additional instances stand by.
 
-## Core Schema (6 ledger tables + 4 durability/coordination tables)
+## Core schema and durability/coordination tables
 
 1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
 2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)` and payload hash for new records.
@@ -25,6 +25,11 @@ The engine election is backed by the PostgreSQL `writer_leadership` row. Only th
 8. `command_receipts` — atomic command outcomes and permanent-failure receipts.
 9. `command_attempts` — persistent transient retry counts.
 10. `writer_leadership` — singleton writer owner, monotonically increasing fencing token, lease expiry, and heartbeat.
+11. `fx_revaluation_corrections` and `fx_revaluation_correction_review` — verified correction history and manual-review records.
+12. `fx_transaction_provenance_review` and `transaction_reversal_review` — legacy provenance review records.
+13. `writer_failsafe` — shared database-backed reconciliation pause state.
+
+Migration 0017 also enforces entry/account currency agreement on inserts and prevents truncation of immutable transactions and entries.
 
 Accounts can be `active`, `frozen`, or `closed`. Frozen accounts reject debits but accept credits. Closed accounts reject all entries and are terminal. An account can close only when its ledger balance and held balance are both zero.
 
@@ -101,7 +106,7 @@ Revalue an FX transaction:
 }
 ```
 
-Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived from the immutable `fx_revaluation_corrections` event registry (migration 0015), which is written only by the revaluation path: the original `exchange_rate` plus the sum of `new_rate - old_rate` for corrections with an even reversal count. Reversing a correction excludes its transition; reversing that reversal restores it. Migration 0015 backfills legacy corrections only when a successful, non-replay `revalue_fx_transaction` receipt links to the correction id and idempotency key; an outbox row is not required for legacy broker commands. Correction-shaped rows without that durable provenance are not imported and are recorded in `fx_revaluation_correction_review` for manual review. Arbitrary transaction metadata and journal shape alone are not treated as correction identity. `fx_valuation_state` (migration 0014) is retained for compatibility but is no longer read or written. Each correction keeps the existing per-correction minor-unit rounding rule; the derived basis is rate-transition state, not a recalculation of account balances.
+Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived from the immutable `fx_revaluation_corrections` event registry (migration 0015), which is written only by the revaluation path: the original `exchange_rate` plus the sum of `new_rate - old_rate` for verified corrections with an even reversal count. Reversing a correction excludes its transition; reversing that reversal restores it. Migration 0015 backfills legacy corrections only when a successful, non-replay `revalue_fx_transaction` receipt links to the correction id and idempotency key; an outbox row is not required for legacy broker commands. Migration 0016 additionally requires durable provenance for both the original FX transaction and the correction before marking an existing registry row verified. New direct FX posts carry a server-controlled `fx_provenance_verified` flag; caller-supplied metadata markers are not proof. Unverified legacy FX, correction, and reversal rows fail closed and are recorded in the provenance review tables for manual review. Arbitrary transaction metadata and journal shape alone are not treated as correction identity. `fx_valuation_state` (migration 0014) is retained for compatibility but is no longer read or written. Each correction keeps the existing per-correction minor-unit rounding rule; the derived basis is rate-transition state, not a recalculation of account balances.
 
 Reverse a transaction:
 ```json
@@ -112,7 +117,7 @@ Reverse a transaction:
 }
 ```
 
-Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing reversal. Revaluation corrections and reversals of them are supported through the correction registry rather than caller-controlled metadata: the derived basis follows reversal parity, including reversal-of-reversal. Legacy reversal replays remain idempotent, and original FX transaction reversal behavior is unchanged.
+Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing verified reversal. Revaluation corrections and reversals of them are supported through the correction registry rather than caller-controlled metadata: the derived basis follows reversal parity, including reversal-of-reversal. New reversals are provenance-verified; unverified legacy reversal replay or classification fails closed and is recorded for manual review. Original FX transaction reversal behavior is unchanged when provenance is verified.
 
 Hold funds against an available balance:
 ```json
@@ -198,7 +203,7 @@ The consumer stores each outcome in `command_receipts` in the same database tran
 
 When `AMQP_PREFETCH` is greater than `1`, the consumer can collect up to `min(prefetch, 1000)` consecutive regular `post_transaction` deliveries within `CONSUMER_BATCH_TIMEOUT_MS` (default `10` ms) and commit them in one outer PostgreSQL transaction. Each command retains its own savepoint, receipt, idempotency check, and ordered result. Mixed command types and single-delivery batches use the existing per-command path. A transient batch failure rolls back the outer transaction and falls back to the existing single-command retry flow; no delivery is acknowledged before its durable outcome is known.
 
-Writer leadership uses a database lease rather than a process-local consumer flag. The leader renews its lease while idle and before command processing; contenders do not consume until they win election. Each fenced ledger or retry-metadata transaction locks the singleton leadership row, requires the same owner with an unexpired lease when the transaction starts, and checks ownership and lease again immediately before commit while retaining the lock. An expired owner must explicitly re-enter election, and each takeover advances `fence_token`, so a stale writer cannot commit after another owner takes over. API outbox intake and relay status updates remain available independently of writer leadership. Failsafe pause state and multi-relay coordination remain separate follow-ups.
+Writer leadership uses a database lease rather than a process-local consumer flag. The leader renews its lease while idle and before command processing; contenders do not consume until they win election. Each fenced ledger or retry-metadata transaction locks the singleton leadership row, requires the same owner with an unexpired lease when the transaction starts, and checks ownership and lease again immediately before commit while retaining the lock. An expired owner must explicitly re-enter election, and each takeover advances `fence_token`, so a stale writer cannot commit after another owner takes over. API outbox intake and relay status updates remain available independently of writer leadership. Reconciliation pause/resume state is stored in the shared `writer_failsafe` row rather than process-local memory, and fenced writers check it at transaction start and commit. Multi-relay coordination remains a separate follow-up.
 
 `WRITER_LEASE_MS` defaults to `30000`; `WRITER_HEARTBEAT_MS` defaults to `10000`. Startup rejects a non-positive lease or heartbeat, or a heartbeat that is not shorter than the lease. `LedgerRepository::new` defaults to fenced mode with a 30-second lease; isolated tests and benchmarks explicitly use `new_unfenced` and must not be used as production writers.
 
@@ -239,7 +244,7 @@ With PostgreSQL running, execute the legacy FX migration regression:
 cargo run --bin fx_revaluation_legacy_e2e_test
 ```
 
-It applies migrations before 0015, backfills a receipt-provenanced correction, rejects exact-shaped forged, replayed, and oversized rows, records unprovenanced rows for review, and verifies the next derived-basis delta.
+It applies migrations before 0015, backfills a receipt-provenanced correction, rejects exact-shaped forged, replayed, and oversized rows, keeps an old unverified registry row out of the derived basis, records unprovenanced rows for review, and verifies the next derived-basis delta.
 
 With PostgreSQL running, execute the reversal integration test:
 

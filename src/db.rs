@@ -148,6 +148,100 @@ impl AccountState {
     }
 }
 
+const FX_PROVENANCE: &str = "post_fx_transaction";
+const REVERSAL_PROVENANCE: &str = "reverse_transaction";
+
+async fn fx_provenance_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    transaction_id: Uuid,
+) -> Result<bool, LedgerError> {
+    Ok(sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM transactions t
+            WHERE t.id = $1
+              AND (
+                  t.fx_provenance_verified
+                  OR EXISTS (
+                      SELECT 1
+                      FROM command_receipts cr
+                      WHERE cr.command_type = 'post_fx_transaction'
+                        AND cr.status = 'succeeded'
+                        AND jsonb_typeof(cr.result #> '{posted,transaction_id}') = 'string'
+                        AND cr.result #>> '{posted,transaction_id}' = t.id::text
+                        AND jsonb_typeof(cr.result #> '{posted,idempotency_key}') = 'string'
+                        AND cr.result #>> '{posted,idempotency_key}' = t.idempotency_key
+                        AND jsonb_typeof(cr.result #> '{posted,replayed}') = 'boolean'
+                        AND cr.result #>> '{posted,replayed}' = 'false'
+                  )
+              )
+        )
+        "#,
+    )
+    .bind(transaction_id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn require_fx_provenance_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    transaction_id: Uuid,
+) -> Result<(), LedgerError> {
+    if fx_provenance_tx(tx, transaction_id).await? {
+        return Ok(());
+    }
+    Err(LedgerError::FxProvenanceRequired(transaction_id))
+}
+
+fn require_reversal_provenance_tx(
+    original_transaction_id: Uuid,
+    reversal_transaction_id: Uuid,
+) -> Result<(), LedgerError> {
+    Err(LedgerError::ReversalProvenanceRequired {
+        original_transaction_id,
+        reversal_transaction_id,
+    })
+}
+
+async fn record_provenance_review_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    error: &LedgerError,
+) -> Result<(), LedgerError> {
+    match error {
+        LedgerError::FxProvenanceRequired(transaction_id) => {
+            sqlx::query(
+                "INSERT INTO fx_transaction_provenance_review (transaction_id, reason) VALUES ($1, 'original_fx_provenance_unverified') ON CONFLICT DO NOTHING",
+            )
+            .bind(transaction_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        LedgerError::FxCorrectionProvenanceRequired(correction_id) => {
+            sqlx::query(
+                "INSERT INTO fx_revaluation_correction_review (correction_transaction_id, reason) VALUES ($1, 'correction_provenance_unverified') ON CONFLICT DO NOTHING",
+            )
+            .bind(correction_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        LedgerError::ReversalProvenanceRequired {
+            original_transaction_id,
+            reversal_transaction_id,
+        } => {
+            sqlx::query(
+                "INSERT INTO transaction_reversal_review (original_transaction_id, reversal_transaction_id, reason) VALUES ($1, $2, 'legacy_reversal_provenance_unverified') ON CONFLICT DO NOTHING",
+            )
+            .bind(original_transaction_id)
+            .bind(reversal_transaction_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FxReversalContext {
     original_transaction_id: Uuid,
@@ -166,13 +260,19 @@ async fn fx_reversal_context_tx(
                 "cycle detected in transaction reversal chain".into(),
             ));
         }
-        let original = sqlx::query_scalar::<_, Uuid>(
-            "SELECT original_transaction_id FROM transaction_reversals WHERE reversal_transaction_id = $1",
+        let reversal = sqlx::query(
+            "SELECT original_transaction_id, provenance_verified FROM transaction_reversals WHERE reversal_transaction_id = $1",
         )
         .bind(current)
         .fetch_optional(&mut **tx)
         .await?;
-        if let Some(original) = original {
+        if let Some(row) = reversal {
+            let original: Uuid = row.get("original_transaction_id");
+            let verified: bool = row.get("provenance_verified");
+            if !verified {
+                require_reversal_provenance_tx(original, current)?;
+                return Ok(None);
+            }
             current = original;
             continue;
         }
@@ -183,19 +283,25 @@ async fn fx_reversal_context_tx(
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| LedgerError::Validation("transaction not found".into()))?;
-        if let Some(original_transaction_id) = sqlx::query_scalar::<_, Uuid>(
-            "SELECT original_transaction_id FROM fx_revaluation_corrections WHERE correction_transaction_id = $1",
+        let correction = sqlx::query(
+            "SELECT original_transaction_id, provenance_verified FROM fx_revaluation_corrections WHERE correction_transaction_id = $1",
         )
         .bind(current)
         .fetch_optional(&mut **tx)
-        .await?
-        {
+        .await?;
+        if let Some(row) = correction {
+            let original_transaction_id: Uuid = row.get("original_transaction_id");
+            let verified: bool = row.get("provenance_verified");
+            if !verified {
+                return Err(LedgerError::FxCorrectionProvenanceRequired(current));
+            }
             return Ok(Some(FxReversalContext {
                 original_transaction_id,
                 correction_transaction_id: Some(current),
             }));
         }
         if metadata.get("fx").is_some() {
+            require_fx_provenance_tx(tx, current).await?;
             return Ok(Some(FxReversalContext {
                 original_transaction_id: current,
                 correction_transaction_id: None,
@@ -218,6 +324,7 @@ async fn fx_valuation_basis_tx(
             SELECT correction_transaction_id AS id, old_rate, new_rate, delta, created_at
             FROM fx_revaluation_corrections
             WHERE original_transaction_id = $1
+              AND provenance_verified
         ),
         reversal_walk AS (
             SELECT cr.id AS correction_id, cr.id AS current_id, 0 AS reversal_count,
@@ -290,7 +397,7 @@ async fn reversal_replay_tx(
 ) -> Result<Option<PostedTransaction>, LedgerError> {
     if let Some(row) = sqlx::query(
         r#"
-        SELECT tr.reversal_transaction_id, t.idempotency_key AS reversal_idempotency_key, t.payload_hash
+        SELECT tr.reversal_transaction_id, tr.provenance_verified, t.idempotency_key AS reversal_idempotency_key, t.payload_hash
         FROM transaction_reversals tr
         JOIN transactions t ON t.id = tr.reversal_transaction_id
         WHERE tr.original_transaction_id = $1
@@ -300,6 +407,12 @@ async fn reversal_replay_tx(
     .fetch_optional(&mut **tx)
     .await?
     {
+        let reversal_id: Uuid = row.get("reversal_transaction_id");
+        let verified: bool = row.get("provenance_verified");
+        if !verified {
+            require_reversal_provenance_tx(transaction_id, reversal_id)?;
+            return Ok(None);
+        }
         let existing_key: String = row.get("reversal_idempotency_key");
         if existing_key == idempotency_key {
             let existing_hash: Option<Uuid> = row.get("payload_hash");
@@ -363,6 +476,33 @@ fn idempotency_hash<T: serde::Serialize>(
     Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, &bytes))
 }
 
+async fn lock_named_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    domain: &str,
+    value: &str,
+) -> Result<(), LedgerError> {
+    let key = format!("{domain}:{value}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn lock_keys_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    domain: &str,
+    keys: &[String],
+) -> Result<(), LedgerError> {
+    let mut keys = keys.to_vec();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        lock_named_tx(tx, domain, &key).await?;
+    }
+    Ok(())
+}
+
 fn ensure_idempotency_hash(
     existing_hash: Option<Uuid>,
     payload_hash: Uuid,
@@ -399,6 +539,52 @@ impl LedgerRepository {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub async fn writer_paused(&self) -> Result<bool, LedgerError> {
+        Ok(sqlx::query_scalar("SELECT paused FROM writer_failsafe WHERE singleton = 1")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub async fn pause_writer(&self, reason: &str) -> Result<(), LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE writer_failsafe SET paused = TRUE, reason = $1, updated_at = NOW() WHERE singleton = 1",
+        )
+        .bind(reason)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+        .map_err(LedgerError::from);
+        finish_transaction(tx, result).await
+    }
+
+    pub async fn resume_writer(&self, reason: &str) -> Result<(), LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE writer_failsafe SET paused = FALSE, reason = $1, updated_at = NOW() WHERE singleton = 1",
+        )
+        .bind(reason)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+        .map_err(LedgerError::from);
+        finish_transaction(tx, result).await
+    }
+
+    async fn record_provenance_review(&self, error: &LedgerError) -> Result<(), LedgerError> {
+        if !matches!(
+            error,
+            LedgerError::FxProvenanceRequired(_)
+                | LedgerError::FxCorrectionProvenanceRequired(_)
+                | LedgerError::ReversalProvenanceRequired { .. }
+        ) {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        let result = record_provenance_review_tx(&mut tx, error).await;
+        finish_transaction(tx, result).await
     }
 
     pub fn is_fenced(&self) -> bool {
@@ -449,6 +635,10 @@ impl LedgerRepository {
                 let _ = tx.rollback().await;
                 return Err(err);
             }
+            if let Err(err) = self.ensure_writer_active(&mut tx, false).await {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
         }
         Ok(tx)
     }
@@ -459,6 +649,10 @@ impl LedgerRepository {
     ) -> Result<(), LedgerError> {
         if let Some(writer) = self.writer.clone() {
             if let Err(err) = self.ensure_writer_leadership(&mut tx, &writer, false).await {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+            if let Err(err) = self.ensure_writer_active(&mut tx, true).await {
                 let _ = tx.rollback().await;
                 return Err(err);
             }
@@ -482,6 +676,28 @@ impl LedgerRepository {
                 Err(err)
             }
         }
+    }
+
+    async fn ensure_writer_active(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        lock: bool,
+    ) -> Result<(), LedgerError> {
+        let paused: bool = if lock {
+            sqlx::query_scalar("SELECT paused FROM writer_failsafe WHERE singleton = 1 FOR UPDATE")
+                .fetch_one(&mut **tx)
+                .await?
+        } else {
+            sqlx::query_scalar("SELECT paused FROM writer_failsafe WHERE singleton = 1")
+                .fetch_one(&mut **tx)
+                .await?
+        };
+        if paused {
+            return Err(LedgerError::Transient(
+                "writer is paused by reconciliation".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn ensure_writer_leadership(
@@ -903,6 +1119,7 @@ impl LedgerRepository {
                 sqlx::query("ROLLBACK TO SAVEPOINT ledger_command")
                     .execute(&mut *tx)
                     .await?;
+                record_provenance_review_tx(&mut tx, &err).await?;
                 if err.is_permanent() {
                     sqlx::query(
                         r#"
@@ -962,6 +1179,7 @@ impl LedgerRepository {
             idempotency_keys.push(cmd.idempotency_key.clone());
             account_codes.extend(cmd.entries.iter().map(|entry| entry.account_code.clone()));
         }
+        lock_keys_tx(tx, "transaction", &idempotency_keys).await?;
 
         let codes: Vec<String> = account_codes.into_iter().collect();
         let account_rows = if codes.is_empty() {
@@ -1066,17 +1284,22 @@ impl LedgerRepository {
                     break;
                 }
                 let mut touched: HashMap<&str, (i64, i64)> = HashMap::new();
+                let mut net_deltas: HashMap<&str, i64> = HashMap::new();
+                let currency = cmd.currency.to_ascii_uppercase();
                 let mut item_valid = true;
                 for entry in &cmd.entries {
                     let Some(state) = bulk_accounts.get_mut(entry.account_code.as_str()) else {
                         item_valid = false;
                         break;
                     };
-                    if state.currency != cmd.currency {
+                    if state.currency != currency {
                         item_valid = false;
                         break;
                     }
-                    if state.status != "active" {
+                    if state
+                        .validate_entry_status(entry.account_code.as_str(), entry.amount)
+                        .is_err()
+                    {
                         item_valid = false;
                         break;
                     }
@@ -1084,18 +1307,39 @@ impl LedgerRepository {
                         item_valid = false;
                         break;
                     };
-                    if entry.amount < 0 && !state.allow_negative {
-                        let available = state.balance - state.held_balance;
-                        if available + entry.amount < 0 {
-                            item_valid = false;
-                            break;
-                        }
-                    }
+                    let Some(next_delta) = net_deltas
+                        .entry(entry.account_code.as_str())
+                        .or_insert(0)
+                        .checked_add(entry.amount)
+                    else {
+                        item_valid = false;
+                        break;
+                    };
+                    net_deltas.insert(entry.account_code.as_str(), next_delta);
                     touched
                         .entry(entry.account_code.as_str())
                         .or_insert((state.balance, state.dirty_bumps));
                     state.balance = next_balance;
                     state.dirty_bumps += 1;
+                }
+                if item_valid {
+                    for (code, delta) in &net_deltas {
+                        let Some(&(start_balance, _)) = touched.get(*code) else {
+                            item_valid = false;
+                            break;
+                        };
+                        let Some(state) = bulk_accounts.get(*code) else {
+                            item_valid = false;
+                            break;
+                        };
+                        if state
+                            .validate_final_balance(code, start_balance, *delta)
+                            .is_err()
+                        {
+                            item_valid = false;
+                            break;
+                        }
+                    }
                 }
                 if !item_valid {
                     all_valid = false;
@@ -1120,7 +1364,7 @@ impl LedgerRepository {
                     *cur += entry.amount;
                     ent_tx_ids.push(tx_id);
                     ent_acct_ids.push(state.id);
-                    ent_currencies.push(cmd.currency.clone());
+                    ent_currencies.push(currency.clone());
                     ent_amounts.push(entry.amount);
                     ent_balances_after.push(*cur);
                 }
@@ -1367,6 +1611,7 @@ impl LedgerRepository {
         sqlx::query("ROLLBACK TO SAVEPOINT ledger_command")
             .execute(&mut **tx)
             .await?;
+        record_provenance_review_tx(tx, &err).await?;
         if err.is_permanent() {
             sqlx::query(
                 r#"
@@ -1538,6 +1783,7 @@ impl LedgerRepository {
     ) -> Result<Uuid, LedgerError> {
         cmd.validate()?;
         let payload_hash = idempotency_hash("hold_funds", cmd)?;
+        lock_named_tx(tx, "hold", &cmd.idempotency_key).await?;
 
         if let Some(row) = sqlx::query(
             "SELECT id, payload_hash FROM fund_holds WHERE idempotency_key = $1",
@@ -1760,6 +2006,9 @@ impl LedgerRepository {
         cmd.validate()?;
         let currency = cmd.currency.to_ascii_uppercase();
         let payload_hash = idempotency_hash("post_transaction", cmd)?;
+        if cache.is_none() {
+            lock_named_tx(tx, "transaction", &cmd.idempotency_key).await?;
+        }
 
         // 1. Idempotency check: if we already processed this key, return the existing tx.
         let existing = if let Some(cache) = cache.as_deref_mut() {
@@ -2001,6 +2250,7 @@ impl LedgerRepository {
         let from_clearing_code = format!("{}:{}", cmd.clearing_prefix, from_currency);
         let to_clearing_code = format!("{}:{}", cmd.clearing_prefix, to_currency);
         let payload_hash = idempotency_hash("post_fx_transaction", cmd)?;
+        lock_named_tx(tx, "transaction", &cmd.idempotency_key).await?;
 
         // 1. Idempotency check.
         if let Some(row) = sqlx::query(
@@ -2104,6 +2354,7 @@ impl LedgerRepository {
             obj.insert(
                 "fx".to_string(),
                 serde_json::json!({
+                    "provenance": FX_PROVENANCE,
                     "from_currency": from_currency,
                     "to_currency": to_currency,
                     "from_amount": cmd.from_amount,
@@ -2121,19 +2372,40 @@ impl LedgerRepository {
         }
 
         let tx_id = Uuid::now_v7();
-        sqlx::query(
-            r#"
-            INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash)
-            VALUES ($1, $2, $3, $4, $5)
-            "#,
+        let has_fx_provenance_column: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'transactions'::regclass AND attname = 'fx_provenance_verified' AND NOT attisdropped)",
         )
-        .bind(tx_id)
-        .bind(&cmd.idempotency_key)
-        .bind(&cmd.description)
-        .bind(&metadata)
-        .bind(payload_hash)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
+        if has_fx_provenance_column {
+            sqlx::query(
+                r#"
+                INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash, fx_provenance_verified)
+                VALUES ($1, $2, $3, $4, $5, TRUE)
+                "#,
+            )
+            .bind(tx_id)
+            .bind(&cmd.idempotency_key)
+            .bind(&cmd.description)
+            .bind(&metadata)
+            .bind(payload_hash)
+            .execute(&mut **tx)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO transactions (id, idempotency_key, description, metadata, payload_hash)
+                VALUES ($1, $2, $3, $4, $5)
+                "#,
+            )
+            .bind(tx_id)
+            .bind(&cmd.idempotency_key)
+            .bind(&cmd.description)
+            .bind(&metadata)
+            .bind(payload_hash)
+            .execute(&mut **tx)
+            .await?;
+        }
 
         // 5. Insert immutable multi-currency entry legs.
         for entry in &fx_entries {
@@ -2188,7 +2460,11 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.revalue_fx_transaction_tx(&mut tx, cmd).await;
-        self.finish_write_transaction(tx, result).await
+        let result = self.finish_write_transaction(tx, result).await;
+        if let Err(error) = &result {
+            self.record_provenance_review(error).await?;
+        }
+        result
     }
 
     async fn revalue_fx_transaction_tx(
@@ -2199,6 +2475,7 @@ impl LedgerRepository {
         cmd.validate()?;
 
         let command_hash = idempotency_hash("revalue_fx_transaction", cmd)?;
+        lock_named_tx(tx, "transaction", &cmd.idempotency_key).await?;
         let existing = sqlx::query(
             "SELECT id, metadata FROM transactions WHERE idempotency_key = $1",
         )
@@ -2246,6 +2523,7 @@ impl LedgerRepository {
         let fx = metadata.get("fx").ok_or_else(|| {
             LedgerError::Validation("transaction is not an FX transaction".into())
         })?;
+        require_fx_provenance_tx(tx, cmd.transaction_id).await?;
 
         let from_amount = fx
             .get("from_amount")
@@ -2387,8 +2665,9 @@ impl LedgerRepository {
                     original_transaction_id,
                     old_rate,
                     new_rate,
-                    delta
-                ) VALUES ($1, $2, $3, $4, $5)
+                    delta,
+                    provenance_verified
+                ) VALUES ($1, $2, $3, $4, $5, TRUE)
                 "#,
             )
             .bind(posted.transaction_id)
@@ -2408,7 +2687,11 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         let mut tx = self.begin_write_tx().await?;
         let result = self.reverse_transaction_tx(&mut tx, cmd).await;
-        self.finish_write_transaction(tx, result).await
+        let result = self.finish_write_transaction(tx, result).await;
+        if let Err(error) = &result {
+            self.record_provenance_review(error).await?;
+        }
+        result
     }
 
     async fn reverse_transaction_tx(
@@ -2418,6 +2701,8 @@ impl LedgerRepository {
     ) -> Result<PostedTransaction, LedgerError> {
         cmd.validate()?;
         let payload_hash = idempotency_hash("reverse_transaction", cmd)?;
+        lock_named_tx(tx, "transaction", &cmd.idempotency_key).await?;
+        lock_named_tx(tx, "reversal", &cmd.transaction_id.to_string()).await?;
 
         let rows = sqlx::query(
             r#"
@@ -2571,6 +2856,7 @@ impl LedgerRepository {
             obj.insert(
                 "reversal".to_string(),
                 serde_json::json!({
+                    "provenance": REVERSAL_PROVENANCE,
                     "original_transaction_id": cmd.transaction_id,
                     "original_entry_count": reversal_entries.len(),
                 }),
@@ -2598,7 +2884,7 @@ impl LedgerRepository {
         .await?;
 
         sqlx::query(
-            "INSERT INTO transaction_reversals (original_transaction_id, reversal_transaction_id) VALUES ($1, $2)",
+            "INSERT INTO transaction_reversals (original_transaction_id, reversal_transaction_id, provenance_verified) VALUES ($1, $2, TRUE)",
         )
         .bind(cmd.transaction_id)
         .bind(tx_id)
@@ -2687,6 +2973,7 @@ impl LedgerRepository {
                 account_codes_set.insert(entry.account_code.clone());
             }
         }
+        lock_keys_tx(tx, "transaction", &idem_keys).await?;
         let account_codes: Vec<String> = account_codes_set.into_iter().collect();
 
         // 1. Bulk idempotency check.

@@ -89,6 +89,11 @@ impl CreateAccountCmd {
 impl PostTransactionCmd {
     /// Enforces double-entry and TTL invariants before hitting the database.
     pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.metadata.get("fx").is_some() || self.metadata.get("reversal").is_some() {
+            return Err(LedgerError::Validation(
+                "ordinary transactions cannot contain fx or reversal metadata".into(),
+            ));
+        }
         if let Some(expires_at) = self.expires_at {
             if Utc::now() > expires_at {
                 return Err(LedgerError::Expired(self.idempotency_key.clone()));
@@ -178,6 +183,11 @@ pub struct FxEntry {
 
 impl PostFxTransactionCmd {
     pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.metadata.get("fx").is_some() || self.metadata.get("reversal").is_some() {
+            return Err(LedgerError::Validation(
+                "FX commands cannot contain reserved fx or reversal metadata".into(),
+            ));
+        }
         if self.idempotency_key.trim().is_empty() {
             return Err(LedgerError::Validation(
                 "idempotency_key must not be empty".into(),
@@ -338,6 +348,11 @@ pub struct RevalueFxTransactionCmd {
 
 impl RevalueFxTransactionCmd {
     pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.metadata.get("fx").is_some() || self.metadata.get("reversal").is_some() {
+            return Err(LedgerError::Validation(
+                "revaluation commands cannot contain reserved fx or reversal metadata".into(),
+            ));
+        }
         if self.idempotency_key.trim().is_empty() {
             return Err(LedgerError::Validation(
                 "idempotency_key must not be empty".into(),
@@ -370,6 +385,11 @@ pub struct ReverseTransactionCmd {
 
 impl ReverseTransactionCmd {
     pub fn validate(&self) -> Result<(), LedgerError> {
+        if self.metadata.get("fx").is_some() || self.metadata.get("reversal").is_some() {
+            return Err(LedgerError::Validation(
+                "reversal commands cannot contain reserved fx or reversal metadata".into(),
+            ));
+        }
         if self.idempotency_key.trim().is_empty() {
             return Err(LedgerError::Validation(
                 "idempotency_key must not be empty".into(),
@@ -831,8 +851,14 @@ mod tests {
 
         let invalid = ReverseTransactionCmd {
             idempotency_key: String::new(),
-            ..cmd
+            ..cmd.clone()
         };
         assert!(matches!(invalid.validate(), Err(LedgerError::Validation(_))));
+
+        let forged = ReverseTransactionCmd {
+            metadata: serde_json::json!({ "fx": {} }),
+            ..cmd
+        };
+        assert!(matches!(forged.validate(), Err(LedgerError::Validation(_))));
     }
 }

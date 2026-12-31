@@ -114,25 +114,96 @@ async fn main() -> anyhow::Result<()> {
         "clearing IDR must return to its original balance"
     );
 
-    let rejected = repo
+    let correction_reversal = repo
         .reverse_transaction(&ReverseTransactionCmd {
             idempotency_key: format!("fxreval:reverse-correction:{short_id}"),
             transaction_id: r1.transaction_id,
             description: String::new(),
             metadata: serde_json::json!({}),
         })
-        .await;
+        .await?;
     anyhow::ensure!(
-        matches!(rejected, Err(ledger_core::error::LedgerError::Validation(_))),
-        "reversing a revaluation correction must be rejected as a validation error"
+        !correction_reversal.replayed,
+        "reversing a revaluation correction must post a reversal"
     );
+    anyhow::ensure!(
+        balance(&pool, &fx_to).await? == 15_900_000,
+        "reversing r1 must remove its +100000 correction"
+    );
+
+    let correction_reversal_replay = repo
+        .reverse_transaction(&ReverseTransactionCmd {
+            idempotency_key: format!("fxreval:reverse-correction:{short_id}"),
+            transaction_id: r1.transaction_id,
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .await?;
+    anyhow::ensure!(correction_reversal_replay.replayed);
+    anyhow::ensure!(
+        correction_reversal_replay.transaction_id == correction_reversal.transaction_id
+    );
+    anyhow::ensure!(balance(&pool, &fx_to).await? == 15_900_000);
 
     let r4 = repo
         .revalue_fx_transaction(&revalue(format!("fxreval:r4:{short_id}"), "16100.00"))
         .await?;
     anyhow::ensure!(
         balance(&pool, &fx_to).await? == 16_100_000,
-        "basis must be unchanged after the rejected correction reversal"
+        "derived basis after reversing r1 must produce the correct r4 delta"
+    );
+
+    let reversal_of_reversal = repo
+        .reverse_transaction(&ReverseTransactionCmd {
+            idempotency_key: format!("fxreval:reverse-reversal:{short_id}"),
+            transaction_id: correction_reversal.transaction_id,
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .await?;
+    anyhow::ensure!(!reversal_of_reversal.replayed);
+    anyhow::ensure!(
+        balance(&pool, &fx_to).await? == 16_200_000,
+        "reversing the r1 reversal must restore r1 and preserve r2"
+    );
+
+    let r5 = repo
+        .revalue_fx_transaction(&revalue(format!("fxreval:r5:{short_id}"), "16300.00"))
+        .await?;
+    anyhow::ensure!(
+        balance(&pool, &fx_to).await? == 16_300_000,
+        "revaluation after reversal-of-reversal must use the restored basis"
+    );
+
+    let reverse_a = ReverseTransactionCmd {
+        idempotency_key: format!("fxreval:concurrent-reverse-a:{short_id}"),
+        transaction_id: r5.transaction_id,
+        description: String::new(),
+        metadata: serde_json::json!({}),
+    };
+    let reverse_b = ReverseTransactionCmd {
+        idempotency_key: format!("fxreval:concurrent-reverse-b:{short_id}"),
+        transaction_id: r5.transaction_id,
+        description: String::new(),
+        metadata: serde_json::json!({}),
+    };
+    let (reverse_a_result, reverse_b_result) = tokio::join!(
+        repo.reverse_transaction(&reverse_a),
+        repo.reverse_transaction(&reverse_b)
+    );
+    let reverse_a_result = reverse_a_result?;
+    let reverse_b_result = reverse_b_result?;
+    anyhow::ensure!(
+        reverse_a_result.replayed != reverse_b_result.replayed,
+        "concurrent reversals must produce one posting and one replay"
+    );
+    anyhow::ensure!(
+        reverse_a_result.transaction_id == reverse_b_result.transaction_id,
+        "concurrent reversals must return the same reversal transaction"
+    );
+    anyhow::ensure!(
+        balance(&pool, &fx_to).await? == 16_200_000,
+        "concurrent correction reversal must only negate the correction once"
     );
 
     let usd_peer = format!("user:fxreval:peer:{short_id}");
@@ -175,14 +246,20 @@ async fn main() -> anyhow::Result<()> {
     );
 
     println!(
-        "r1={} r2={} r3={} r4={}",
-        r1.transaction_id, r2.transaction_id, r3.transaction_id, r4.transaction_id
+        "r1={} r2={} r3={} r4={} r5={}",
+        r1.transaction_id,
+        r2.transaction_id,
+        r3.transaction_id,
+        r4.transaction_id,
+        r5.transaction_id
     );
     println!("incremental_revaluation=ok");
     println!("revaluation_round_trip=ok");
     println!("idempotent_replay=ok");
-    println!("correction_reversal_rejected=ok");
-    println!("basis_stable_after_rejected_reversal=ok");
+    println!("correction_reversal_and_replay=ok");
+    println!("derived_basis_after_correction_reversal=ok");
+    println!("reversal_of_reversal_restores_basis=ok");
+    println!("concurrent_correction_reversal_replay=ok");
     println!("regular_reversal_still_works=ok");
     Ok(())
 }

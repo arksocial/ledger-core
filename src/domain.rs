@@ -503,6 +503,54 @@ fn div_round(numerator: i128, denominator: i128) -> Result<i128, LedgerError> {
     }
 }
 
+fn format_decimal_rate(value: i128, scale: u32) -> String {
+    if scale == 0 {
+        return value.to_string();
+    }
+    let digits = value.to_string();
+    let scale = scale as usize;
+    if digits.len() <= scale {
+        format!("0.{}{}", "0".repeat(scale - digits.len()), digits)
+    } else {
+        let split = digits.len() - scale;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    }
+}
+
+pub(crate) fn fx_derived_valuation_basis(
+    original_rate: &str,
+    transitions: &[(String, String)],
+) -> Result<String, LedgerError> {
+    let (original_num, original_scale) = parse_decimal_rate(original_rate)?;
+    let mut scale = original_scale;
+    let mut parsed = Vec::with_capacity(transitions.len());
+    for (old_rate, new_rate) in transitions {
+        let (old_num, old_scale) = parse_decimal_rate(old_rate)?;
+        let (new_num, new_scale) = parse_decimal_rate(new_rate)?;
+        scale = scale.max(old_scale).max(new_scale);
+        parsed.push((old_num, old_scale, new_num, new_scale));
+    }
+    let rescale = |num: i128, from_scale: u32| -> Result<i128, LedgerError> {
+        num.checked_mul(pow10(scale - from_scale)?)
+            .ok_or(LedgerError::Overflow)
+    };
+    let mut basis = rescale(original_num, original_scale)?;
+    for (old_num, old_scale, new_num, new_scale) in parsed {
+        let old_scaled = rescale(old_num, old_scale)?;
+        let new_scaled = rescale(new_num, new_scale)?;
+        let transition = new_scaled
+            .checked_sub(old_scaled)
+            .ok_or(LedgerError::Overflow)?;
+        basis = basis.checked_add(transition).ok_or(LedgerError::Overflow)?;
+    }
+    if basis <= 0 {
+        return Err(LedgerError::Validation(
+            "derived FX valuation basis must be positive".into(),
+        ));
+    }
+    Ok(format_decimal_rate(basis, scale))
+}
+
 pub(crate) fn fx_revaluation_delta(
     from_amount: i64,
     old_rate: &str,
@@ -703,6 +751,60 @@ mod tests {
             fx_revaluation_delta(1000, "16000.00", "16000.00"),
             Err(LedgerError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn fx_derived_basis_replays_active_transitions() {
+        let transitions = vec![
+            ("16000.00".into(), "16100.00".into()),
+            ("16100.00".into(), "16200.00".into()),
+        ];
+        assert_eq!(
+            fx_derived_valuation_basis("16000.00", &transitions).unwrap(),
+            "16200.00"
+        );
+        assert_eq!(
+            fx_derived_valuation_basis("16000.00", &transitions[1..]).unwrap(),
+            "16100.00"
+        );
+        assert_eq!(
+            fx_derived_valuation_basis("16000.00", &[]).unwrap(),
+            "16000.00"
+        );
+    }
+
+    #[test]
+    fn fx_derived_basis_handles_legacy_and_negative_transitions() {
+        let legacy = vec![
+            ("16000.00".into(), "16100.00".into()),
+            ("16000.00".into(), "16200.00".into()),
+        ];
+        assert_eq!(
+            fx_derived_valuation_basis("16000.00", &legacy).unwrap(),
+            "16300.00"
+        );
+        let negative = vec![("16200.00".into(), "16000.00".into())];
+        assert_eq!(
+            fx_derived_valuation_basis("16200.00", &negative).unwrap(),
+            "16000.00"
+        );
+        assert!(fx_derived_valuation_basis("1.00", &negative).is_err());
+    }
+
+    #[test]
+    fn fx_derived_basis_preserves_fractional_rate_precision() {
+        let transitions = vec![
+            ("1.0000".into(), "1.0005".into()),
+            ("1.0005".into(), "1.0010".into()),
+        ];
+        assert_eq!(
+            fx_derived_valuation_basis("1.0000", &transitions).unwrap(),
+            "1.0010"
+        );
+        assert_eq!(
+            fx_derived_valuation_basis("1.0000", &transitions[1..]).unwrap(),
+            "1.0005"
+        );
     }
 
     #[test]

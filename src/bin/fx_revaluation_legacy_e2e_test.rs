@@ -95,6 +95,14 @@ async fn record_receipt(
     .bind(result)
     .execute(pool)
     .await?;
+    repo.mark_outbox_sent(envelope.command_id).await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM command_outbox WHERE command_id = $1 AND status = 'pending')",
+    )
+    .bind(envelope.command_id)
+    .fetch_one(pool)
+    .await?;
+    anyhow::ensure!(!pending, "legacy receipt fixture left a pending outbox row");
     Ok(())
 }
 

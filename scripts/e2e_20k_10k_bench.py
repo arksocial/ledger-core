@@ -129,6 +129,7 @@ account_commands = [
 
 elapsed, latencies, errors = run_phase(account_commands)
 report_phase("account intake", N_ACCOUNTS, elapsed, latencies, errors)
+account_errors = errors
 accounts_ready = wait_for(
     "SELECT count(*) FROM accounts WHERE code LIKE %s",
     N_ACCOUNTS,
@@ -159,6 +160,7 @@ for i in range(N_TXS):
 tx_start = time.perf_counter()
 elapsed, latencies, errors = run_phase(tx_commands)
 report_phase("tx intake", N_TXS, elapsed, latencies, errors)
+tx_errors = errors
 
 txs_ready = wait_for(
     "SELECT count(*) FROM transactions WHERE idempotency_key LIKE %s",
@@ -182,3 +184,17 @@ nonzero = scalar(
     "GROUP BY transaction_id HAVING SUM(amount) <> 0) x"
 )
 print(f"accounting invariants (unbalanced/drift/nonzero): {unbalanced}/{drift}/{nonzero}")
+
+failures = []
+if account_errors or tx_errors:
+    failures.append(f"HTTP errors: accounts={len(account_errors)} transactions={len(tx_errors)}")
+if not accounts_ready:
+    failures.append("not all accounts reached the database")
+if not txs_ready:
+    failures.append("not all transactions reached the database")
+if unbalanced or drift or nonzero:
+    failures.append(
+        f"accounting invariants failed: unbalanced={unbalanced} drift={drift} nonzero={nonzero}"
+    )
+if failures:
+    raise SystemExit("benchmark validation failed: " + "; ".join(failures))

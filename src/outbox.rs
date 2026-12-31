@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::db::{LedgerRepository, OutboxRecord};
 use crate::queue::setup_topology;
-use crate::resilience::{CircuitBreaker, WriterControl};
+use crate::resilience::CircuitBreaker;
 
 const RELAY_LATENCY_SAMPLES: usize = 4_096;
 const RELAY_METRICS_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -250,16 +250,26 @@ async fn drain_in_flight(
     Ok(())
 }
 
+async fn writer_paused(repo: &LedgerRepository, breaker: &CircuitBreaker) -> bool {
+    match repo.writer_paused().await {
+        Ok(paused) => paused,
+        Err(err) => {
+            breaker.record_failure();
+            warn!(error = %err, "failed to read writer failsafe state; pausing relay");
+            true
+        }
+    }
+}
+
 pub async fn run_relay(
     config: Config,
     repo: LedgerRepository,
-    control: WriterControl,
     breaker: CircuitBreaker,
 ) {
     let mut phase_metrics = RelayPhaseMetrics::new(config.relay_phase_metrics);
     let mut standby_logged = false;
     loop {
-        if control.is_paused() || breaker.is_open() {
+        if writer_paused(&repo, &breaker).await || breaker.is_open() {
             sleep_with_metrics(
                 Duration::from_millis(config.outbox_poll_ms.max(10)),
                 &mut phase_metrics,
@@ -295,8 +305,7 @@ pub async fn run_relay(
                 continue;
             }
         };
-        let result =
-            run_connection(&config, &repo, &control, &breaker, &mut phase_metrics).await;
+        let result = run_connection(&config, &repo, &breaker, &mut phase_metrics).await;
         drop(guard);
         if let Err(err) = result {
             breaker.record_failure();
@@ -313,7 +322,6 @@ pub async fn run_relay(
 async fn run_connection(
     config: &Config,
     repo: &LedgerRepository,
-    control: &WriterControl,
     breaker: &CircuitBreaker,
     phase_metrics: &mut RelayPhaseMetrics,
 ) -> anyhow::Result<()> {
@@ -326,7 +334,7 @@ async fn run_connection(
     info!("outbox relay connected");
 
     loop {
-        if control.is_paused() || breaker.is_open() {
+        if writer_paused(repo, breaker).await || breaker.is_open() {
             sleep_with_metrics(
                 Duration::from_millis(config.outbox_poll_ms.max(10)),
                 phase_metrics,
@@ -363,7 +371,7 @@ async fn run_connection(
         let mut in_flight = Vec::with_capacity(confirm_window);
         let mut confirmed = Vec::with_capacity(records.len());
         for record in records {
-            if control.is_paused() || breaker.is_open() {
+            if writer_paused(repo, breaker).await || breaker.is_open() {
                 break;
             }
             match publish_without_confirm(config, &channel, &record, phase_metrics).await {

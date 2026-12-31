@@ -11,7 +11,7 @@ use ledger_core::commands::{self, CommandEnvelope};
 use ledger_core::config::Config;
 use ledger_core::db::LedgerRepository;
 use ledger_core::domain::{CreateAccountCmd, EntryInput, LedgerCommand, PostTransactionCmd};
-use ledger_core::resilience::{CircuitBreaker, WriterControl};
+use ledger_core::resilience::CircuitBreaker;
 use ledger_core::{admin, outbox};
 
 fn post(key: String, source: &str, destination: &str) -> PostTransactionCmd {
@@ -43,7 +43,6 @@ fn spawn_relay(config: Config, repo: LedgerRepository) -> tokio::task::JoinHandl
         outbox::run_relay(
             config,
             repo,
-            WriterControl::default(),
             CircuitBreaker::new(100, Duration::from_secs(60)),
         )
         .await;

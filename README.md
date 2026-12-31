@@ -150,6 +150,7 @@ Regular single and batch posting aggregate repeated account deltas with checked 
 The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1:8080` and must be a loopback address. All endpoints require `Authorization: Bearer <API_TOKEN>`.
 
 - `POST /commands` — durably enqueue a JSON `LedgerCommand` through the transactional outbox; returns `command_id`.
+- `GET /commands/{command_id}` — command outcome status: `succeeded` (with result), `failed_permanent` (with error), `processing`, or `pending` (accepted, not yet processed); 404 if unknown, 400 for a malformed id.
 - `GET /health` — includes writer pause and per-domain circuit-breaker state (`intake`, `relay`, `consumer`).
 - `GET /metrics` — queue and DLQ depths, operational command counters, latency, and failsafe state.
 - `POST /failsafe/resume` — confirmed operator resume after reconciliation and broker health checks; requires `{"confirm":true}`.

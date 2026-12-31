@@ -651,6 +651,59 @@ async fn route(
                 .collect();
             Ok((200, serde_json::Value::Array(rates)))
         }
+        ("GET", path) if path.starts_with("/commands/") => {
+            let id = match Uuid::parse_str(&path["/commands/".len()..]) {
+                Ok(id) => id,
+                Err(_) => {
+                    return Ok((400, serde_json::json!({ "error": "invalid command id" })));
+                }
+            };
+            let receipt = sqlx::query(
+                r#"
+                SELECT status, result, error, created_at, updated_at
+                FROM command_receipts
+                WHERE command_id = $1
+                "#,
+            )
+            .bind(id)
+            .fetch_optional(repo.pool())
+            .await?;
+            if let Some(row) = receipt {
+                let status: String = row.get("status");
+                let created_at: DateTime<Utc> = row.get("created_at");
+                let updated_at: DateTime<Utc> = row.get("updated_at");
+                let mut body = serde_json::json!({
+                    "command_id": id,
+                    "status": status,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                });
+                if status == "succeeded" {
+                    let result: serde_json::Value = row.get("result");
+                    body["result"] = result;
+                } else if status == "failed_permanent" {
+                    let error: String = row.get("error");
+                    body["error"] = serde_json::Value::String(error);
+                }
+                return Ok((200, body));
+            }
+            let outbox = sqlx::query("SELECT status FROM command_outbox WHERE command_id = $1")
+                .bind(id)
+                .fetch_optional(repo.pool())
+                .await?;
+            if let Some(row) = outbox {
+                let outbox_status: String = row.get("status");
+                return Ok((
+                    200,
+                    serde_json::json!({
+                        "command_id": id,
+                        "status": "pending",
+                        "outbox_status": outbox_status,
+                    }),
+                ));
+            }
+            Ok((404, serde_json::json!({ "error": "command not found" })))
+        }
         ("GET", path) if path.starts_with("/accounts/") => {
             let code = &path["/accounts/".len()..];
             let row = sqlx::query(

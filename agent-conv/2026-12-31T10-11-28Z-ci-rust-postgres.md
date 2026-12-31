@@ -1,0 +1,23 @@
+# Rust and PostgreSQL CI
+
+- **Recorded at:** 2026-12-31T10:11:28Z (UTC).
+- **User request:** “oke then if its possible” — approved adding the Rust and PostgreSQL GitHub Actions workflow if the hosted runner can provide disposable services.
+- **Files changed:**
+  - `.github/workflows/ci.yml` — adds pull-request and main-branch CI with Rust and PostgreSQL jobs.
+  - This conversation record.
+
+## Summary
+
+The Rust job runs `cargo check --all-targets`, `cargo test --all-targets --quiet`, and `cargo clippy --all-targets -- -D warnings` on GitHub-hosted Ubuntu with Cargo caching. The PostgreSQL job starts a disposable PostgreSQL 16 service container with loopback-only test connectivity and trust authentication for the CI database, then runs the legacy FX provenance regression followed by the ten existing PostgreSQL e2e suites. The legacy regression runs first because it constructs a pre-0015 schema before applying migration 0015. Workflow concurrency cancels superseded runs, and both jobs have bounded timeouts. RabbitMQ and full-pipeline tests are intentionally not included in this first CI increment. A repository-wide formatting gate is not included because the existing tree has unrelated pre-existing `cargo fmt --all -- --check` differences.
+
+## Local verification
+
+- Parsed `.github/workflows/ci.yml` with PyYAML — **passed**; jobs `rust` and `postgres` were present.
+- `cargo test --all-targets --quiet` — **27 passed; 0 failed** across the library and binary test harnesses.
+- The exact credential-free PostgreSQL test sequence on fresh loopback cluster `127.0.0.1:55456/postgres` — **all passed**: `fx_revaluation_legacy_e2e_test`, `fx_revaluation_e2e_test`, `relay_guard_e2e_test`, `atomic_journal_e2e_test`, `consumer_batch_e2e_test`, `balance_e2e_test`, `reversal_e2e_test`, `idempotency_e2e_test`, `trial_balance_e2e_test`, `failsafe_e2e_test`, and `writer_fencing_e2e_test`.
+- `git diff --check` — **passed** after the credential-free workflow edit.
+- GitHub Actions execution is **pending** until this workflow is pushed to PR #41.
+
+## Full final response
+
+Added a focused Rust and PostgreSQL CI workflow to PR #41. It uses disposable GitHub-hosted service infrastructure, runs the Rust checks and the complete PostgreSQL e2e sequence, and leaves RabbitMQ/full-pipeline coverage for a separate increment. Local YAML, Rust, PostgreSQL, and diff validation passed; GitHub Actions results will be recorded after the workflow runs.

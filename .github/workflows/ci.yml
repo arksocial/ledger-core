@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Check all targets
+        run: cargo check --all-targets
+      - name: Test all targets
+        run: cargo test --all-targets --quiet
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  postgres:
+    name: PostgreSQL e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ledger
+          POSTGRES_DB: ledger
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ledger -d ledger"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://ledger@127.0.0.1:5432/ledger
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Run PostgreSQL e2e tests
+        run: |
+          set -euo pipefail
+          for test in \
+            fx_revaluation_legacy_e2e_test \
+            fx_revaluation_e2e_test \
+            relay_guard_e2e_test \
+            atomic_journal_e2e_test \
+            consumer_batch_e2e_test \
+            balance_e2e_test \
+            reversal_e2e_test \
+            idempotency_e2e_test \
+            trial_balance_e2e_test \
+            failsafe_e2e_test \
+            writer_fencing_e2e_test
+          do
+            echo "=== ${test} ==="
+            cargo run --quiet --bin "${test}"
+          done

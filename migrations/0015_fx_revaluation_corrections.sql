@@ -10,6 +10,12 @@ CREATE TABLE IF NOT EXISTS fx_revaluation_corrections (
 CREATE INDEX IF NOT EXISTS idx_fx_revaluation_corrections_original
     ON fx_revaluation_corrections (original_transaction_id, correction_transaction_id);
 
+CREATE TABLE IF NOT EXISTS fx_revaluation_correction_review (
+    correction_transaction_id UUID PRIMARY KEY REFERENCES transactions (id) ON DELETE RESTRICT,
+    reason                     TEXT NOT NULL,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 DO $$
 DECLARE
     v_candidate RECORD;
@@ -37,7 +43,7 @@ DECLARE
     v_ready BOOLEAN;
 BEGIN
     FOR v_candidate IN
-        SELECT id, metadata, created_at
+        SELECT id, idempotency_key, metadata, created_at
         FROM transactions
         WHERE metadata ? 'revaluation'
           AND metadata #>> '{revaluation,original_transaction_id}' IS NOT NULL
@@ -187,21 +193,49 @@ BEGIN
         END;
 
         IF v_ready THEN
-            INSERT INTO fx_revaluation_corrections (
-                correction_transaction_id,
-                original_transaction_id,
-                old_rate,
-                new_rate,
-                delta,
-                created_at
-            ) VALUES (
-                v_candidate.id,
-                v_original_id,
-                v_old_rate,
-                v_new_rate,
-                v_delta,
-                v_candidate.created_at
-            ) ON CONFLICT (correction_transaction_id) DO NOTHING;
+            IF EXISTS (
+                SELECT 1
+                FROM command_receipts cr
+                WHERE cr.command_type = 'revalue_fx_transaction'
+                  AND cr.status = 'succeeded'
+                  AND jsonb_typeof(cr.result #> '{posted,transaction_id}') = 'string'
+                  AND cr.result #>> '{posted,transaction_id}' = v_candidate.id::text
+                  AND jsonb_typeof(cr.result #> '{posted,idempotency_key}') = 'string'
+                  AND cr.result #>> '{posted,idempotency_key}' = v_candidate.idempotency_key
+                  AND jsonb_typeof(cr.result #> '{posted,entry_count}') = 'number'
+                  AND cr.result #>> '{posted,entry_count}' = '3'
+                  AND jsonb_typeof(cr.result #> '{posted,replayed}') = 'boolean'
+                  AND cr.result #>> '{posted,replayed}' = 'false'
+            ) THEN
+                INSERT INTO fx_revaluation_corrections (
+                    correction_transaction_id,
+                    original_transaction_id,
+                    old_rate,
+                    new_rate,
+                    delta,
+                    created_at
+                ) VALUES (
+                    v_candidate.id,
+                    v_original_id,
+                    v_old_rate,
+                    v_new_rate,
+                    v_delta,
+                    v_candidate.created_at
+                ) ON CONFLICT (correction_transaction_id) DO NOTHING;
+            ELSIF NOT EXISTS (
+                SELECT 1
+                FROM fx_revaluation_corrections frc
+                WHERE frc.correction_transaction_id = v_candidate.id
+            ) THEN
+                INSERT INTO fx_revaluation_correction_review (
+                    correction_transaction_id,
+                    reason
+                ) VALUES (
+                    v_candidate.id,
+                    'missing_non_replay_revaluation_receipt'
+                ) ON CONFLICT (correction_transaction_id) DO NOTHING;
+                RAISE WARNING 'FX revaluation correction % requires provenance review', v_candidate.id;
+            END IF;
         END IF;
     END LOOP;
 END $$;

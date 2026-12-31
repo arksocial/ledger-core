@@ -59,7 +59,7 @@ Stores a time-stamped exchange rate in `fx_rates` with base currency, quote curr
 
 ### `revalue_fx_transaction`
 
-Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived on read from the original rate plus active correction rate transitions in the immutable `fx_revaluation_corrections` registry (migration 0015); a recursive reversal walk determines which corrections are active. Only the revaluation path writes registry rows, and migration 0015 backfills legacy corrections after validating their rates, deltas, original FX transaction, currencies, and journal shape. Arbitrary transaction metadata is not correction identity. `fx_valuation_state` (migration 0014) remains for compatibility but is not read or written. Existing per-correction rounding is preserved; the basis is transition state rather than a balance-derived rate.
+Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived on read from the original rate plus active correction rate transitions in the immutable `fx_revaluation_corrections` registry (migration 0015); a recursive reversal walk determines which corrections are active. Only the revaluation path writes registry rows. Migration 0015 backfills legacy corrections after validating their rates, deltas, original FX transaction, currencies, journal shape, and a successful non-replay revaluation receipt bound to the correction id and idempotency key. Outbox rows are not required for legacy broker commands. Correction-shaped rows without durable provenance are excluded and recorded in `fx_revaluation_correction_review` for manual review; metadata and journal shape alone are not correction identity. `fx_valuation_state` (migration 0014) remains for compatibility but is not read or written. Existing per-correction rounding is preserved; the basis is transition state rather than a balance-derived rate.
 
 ### `reverse_transaction`
 
@@ -74,7 +74,8 @@ The schema has six main tables:
 - `entries`: immutable double-entry legs with non-zero signed amounts, per-entry currency, and `balance_after` snapshots.
 - `fx_rates`: time-stamped exchange rates by base/quote currency, source, and effective time.
 - `transaction_reversals`: one-to-one mapping between an original transaction and its reversal, enforced by a primary-key constraint.
-- `fx_revaluation_corrections`: append-only revaluation event registry written atomically by the revaluation path and backfilled from validated legacy correction journals by migration 0015.
+- `fx_revaluation_corrections`: append-only revaluation event registry written atomically by the revaluation path and backfilled from receipt-provenanced legacy corrections by migration 0015.
+- `fx_revaluation_correction_review`: correction-shaped legacy rows without trustworthy receipt provenance, requiring manual review before any registry import.
 - `fx_valuation_state`: legacy basis table retained by migration 0014; current revaluation derives basis from correction history instead.
 - `fund_holds`: idempotent fund reservations with held/released states and payload hash for new records.
 - `writer_leadership`: singleton owner, fencing token, lease expiry, and heartbeat used for cross-process writer exclusion.
@@ -181,6 +182,7 @@ Important variables:
 - `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
 - `bench_e2e_rmq` — publishes account setup, seed data, and mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
+- `fx_revaluation_legacy_e2e_test` — verifies pre-0015 receipt-provenanced backfill, forged/replayed/oversized row exclusion, review records, and post-backfill basis derivation.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.
 - `failsafe_e2e_test` — verifies outbox deduplication, receipt replay, permanent receipts, retry persistence, and reconciliation pause/resume.

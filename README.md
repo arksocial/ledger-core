@@ -101,7 +101,7 @@ Revalue an FX transaction:
 }
 ```
 
-Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived from the immutable `fx_revaluation_corrections` event registry (migration 0015), which is written only by the revaluation path: the original `exchange_rate` plus the sum of `new_rate - old_rate` for corrections with an even reversal count. Reversing a correction excludes its transition; reversing that reversal restores it. Arbitrary transaction metadata is not treated as correction identity. `fx_valuation_state` (migration 0014) is retained for compatibility but is no longer read or written. Each correction keeps the existing per-correction minor-unit rounding rule; the derived basis is rate-transition state, not a recalculation of account balances.
+Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived from the immutable `fx_revaluation_corrections` event registry (migration 0015), which is written only by the revaluation path: the original `exchange_rate` plus the sum of `new_rate - old_rate` for corrections with an even reversal count. Reversing a correction excludes its transition; reversing that reversal restores it. Migration 0015 backfills legacy corrections only when a successful, non-replay `revalue_fx_transaction` receipt links to the correction id and idempotency key; an outbox row is not required for legacy broker commands. Correction-shaped rows without that durable provenance are not imported and are recorded in `fx_revaluation_correction_review` for manual review. Arbitrary transaction metadata and journal shape alone are not treated as correction identity. `fx_valuation_state` (migration 0014) is retained for compatibility but is no longer read or written. Each correction keeps the existing per-correction minor-unit rounding rule; the derived basis is rate-transition state, not a recalculation of account balances.
 
 Reverse a transaction:
 ```json
@@ -232,6 +232,14 @@ cargo run --bin fx_e2e_test
 ```
 
 It publishes account setup, `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
+
+With PostgreSQL running, execute the legacy FX migration regression:
+
+```bash
+cargo run --bin fx_revaluation_legacy_e2e_test
+```
+
+It applies migrations before 0015, backfills a receipt-provenanced correction, rejects exact-shaped forged, replayed, and oversized rows, records unprovenanced rows for review, and verifies the next derived-basis delta.
 
 With PostgreSQL running, execute the reversal integration test:
 

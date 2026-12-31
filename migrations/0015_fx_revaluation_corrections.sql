@@ -25,6 +25,10 @@ DECLARE
     v_to_clearing TEXT;
     v_clearing_prefix TEXT;
     v_expected_delta NUMERIC;
+    v_old_numerator NUMERIC;
+    v_new_numerator NUMERIC;
+    v_old_scale INTEGER;
+    v_new_scale INTEGER;
     v_entry_count BIGINT;
     v_destination_count BIGINT;
     v_clearing_count BIGINT;
@@ -58,6 +62,10 @@ BEGIN
             v_to_clearing := NULL;
             v_clearing_prefix := NULL;
             v_expected_delta := NULL;
+            v_old_numerator := NULL;
+            v_new_numerator := NULL;
+            v_old_scale := NULL;
+            v_new_scale := NULL;
             v_entry_count := NULL;
             v_destination_count := NULL;
             v_clearing_count := NULL;
@@ -82,6 +90,16 @@ BEGIN
                 CONTINUE;
             END IF;
             IF v_old_rate::numeric <= 0 OR v_new_rate::numeric <= 0 THEN
+                CONTINUE;
+            END IF;
+            v_old_numerator := replace(v_old_rate, '.', '')::numeric;
+            v_new_numerator := replace(v_new_rate, '.', '')::numeric;
+            v_old_scale := length(split_part(v_old_rate, '.', 2));
+            v_new_scale := length(split_part(v_new_rate, '.', 2));
+            IF v_old_numerator * power(10::numeric, 18 - v_old_scale)
+                   > 170141183460469231731687303715884105727
+               OR v_new_numerator * power(10::numeric, 18 - v_new_scale)
+                   > 170141183460469231731687303715884105727 THEN
                 CONTINUE;
             END IF;
             v_delta := (v_candidate.metadata #>> '{revaluation,delta}')::bigint;

@@ -8,9 +8,10 @@ use crate::commands::{
     command_hash, command_type, CommandEnvelope, CommandExecution, CommandOutcome, ParsedCommand,
 };
 use crate::domain::{
-    fx_revaluation_delta, CreateAccountCmd, EntryInput, FxEntry, HoldFundsCmd, LedgerCommand,
-    PostFxTransactionCmd, PostTransactionCmd, PostedTransaction, ReleaseHoldCmd,
-    RevalueFxTransactionCmd, ReverseTransactionCmd, SetAccountStatusCmd, SetFxRateCmd,
+    fx_derived_valuation_basis, fx_revaluation_delta, CreateAccountCmd, EntryInput, FxEntry,
+    HoldFundsCmd, LedgerCommand, PostFxTransactionCmd, PostTransactionCmd, PostedTransaction,
+    ReleaseHoldCmd, RevalueFxTransactionCmd, ReverseTransactionCmd, SetAccountStatusCmd,
+    SetFxRateCmd,
 };
 use crate::error::LedgerError;
 
@@ -145,6 +146,193 @@ impl AccountState {
         self.validate_entry_status(account_code, delta)?;
         self.validate_final_balance(account_code, current_balance, delta)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FxReversalContext {
+    original_transaction_id: Uuid,
+    correction_transaction_id: Option<Uuid>,
+}
+
+async fn fx_reversal_context_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    transaction_id: Uuid,
+) -> Result<Option<FxReversalContext>, LedgerError> {
+    let mut current = transaction_id;
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(current) {
+            return Err(LedgerError::Validation(
+                "cycle detected in transaction reversal chain".into(),
+            ));
+        }
+        let original = sqlx::query_scalar::<_, Uuid>(
+            "SELECT original_transaction_id FROM transaction_reversals WHERE reversal_transaction_id = $1",
+        )
+        .bind(current)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(original) = original {
+            current = original;
+            continue;
+        }
+        let metadata = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT metadata FROM transactions WHERE id = $1",
+        )
+        .bind(current)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| LedgerError::Validation("transaction not found".into()))?;
+        if let Some(original_transaction_id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT original_transaction_id FROM fx_revaluation_corrections WHERE correction_transaction_id = $1",
+        )
+        .bind(current)
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            return Ok(Some(FxReversalContext {
+                original_transaction_id,
+                correction_transaction_id: Some(current),
+            }));
+        }
+        if metadata.get("fx").is_some() {
+            return Ok(Some(FxReversalContext {
+                original_transaction_id: current,
+                correction_transaction_id: None,
+            }));
+        }
+        return Ok(None);
+    }
+}
+
+async fn fx_valuation_basis_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    original_transaction_id: Uuid,
+    from_amount: i64,
+    original_rate: &str,
+    toggle_correction: Option<Uuid>,
+) -> Result<String, LedgerError> {
+    let rows = sqlx::query(
+        r#"
+        WITH RECURSIVE correction_rows AS (
+            SELECT correction_transaction_id AS id, old_rate, new_rate, delta, created_at
+            FROM fx_revaluation_corrections
+            WHERE original_transaction_id = $1
+        ),
+        reversal_walk AS (
+            SELECT cr.id AS correction_id, cr.id AS current_id, 0 AS reversal_count,
+                   ARRAY[cr.id] AS seen
+            FROM correction_rows cr
+            UNION ALL
+            SELECT rw.correction_id, tr.reversal_transaction_id, rw.reversal_count + 1,
+                   rw.seen || tr.reversal_transaction_id
+            FROM reversal_walk rw
+            JOIN transaction_reversals tr ON tr.original_transaction_id = rw.current_id
+            WHERE NOT (tr.reversal_transaction_id = ANY(rw.seen))
+        ),
+        terminal_reversals AS (
+            SELECT rw.correction_id, rw.reversal_count
+            FROM reversal_walk rw
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM transaction_reversals tr
+                WHERE tr.original_transaction_id = rw.current_id
+            )
+        )
+        SELECT cr.id, cr.old_rate, cr.new_rate, cr.delta, tr.reversal_count
+        FROM correction_rows cr
+        LEFT JOIN terminal_reversals tr ON tr.correction_id = cr.id
+        ORDER BY cr.created_at, cr.id
+        "#,
+    )
+    .bind(original_transaction_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut transitions = Vec::with_capacity(rows.len());
+    let mut toggled = false;
+    for row in rows {
+        let correction_id: Uuid = row.get("id");
+        let old_rate: String = row.get("old_rate");
+        let new_rate: String = row.get("new_rate");
+        let delta: i64 = row.get("delta");
+        if fx_revaluation_delta(from_amount, &old_rate, &new_rate)? != delta {
+            return Err(LedgerError::Validation(
+                "FX revaluation correction delta does not match its registry record".into(),
+            ));
+        }
+        let reversal_count: Option<i32> = row.get("reversal_count");
+        let reversal_count = reversal_count.ok_or_else(|| {
+            LedgerError::Validation("cycle detected in transaction reversal chain".into())
+        })?;
+        let mut active = reversal_count % 2 == 0;
+        if toggle_correction == Some(correction_id) {
+            active = !active;
+            toggled = true;
+        }
+        if active {
+            transitions.push((old_rate, new_rate));
+        }
+    }
+    if toggle_correction.is_some() && !toggled {
+        return Err(LedgerError::Validation(
+            "FX revaluation correction not found".into(),
+        ));
+    }
+    fx_derived_valuation_basis(original_rate, &transitions)
+}
+
+async fn reversal_replay_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    transaction_id: Uuid,
+    idempotency_key: &str,
+    payload_hash: Uuid,
+    entry_count: usize,
+) -> Result<Option<PostedTransaction>, LedgerError> {
+    if let Some(row) = sqlx::query(
+        r#"
+        SELECT tr.reversal_transaction_id, t.idempotency_key AS reversal_idempotency_key, t.payload_hash
+        FROM transaction_reversals tr
+        JOIN transactions t ON t.id = tr.reversal_transaction_id
+        WHERE tr.original_transaction_id = $1
+        "#,
+    )
+    .bind(transaction_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let existing_key: String = row.get("reversal_idempotency_key");
+        if existing_key == idempotency_key {
+            let existing_hash: Option<Uuid> = row.get("payload_hash");
+            ensure_idempotency_hash(existing_hash, payload_hash, idempotency_key)?;
+        }
+        let existing_id: Uuid = row.get("reversal_transaction_id");
+        return Ok(Some(PostedTransaction {
+            transaction_id: existing_id,
+            idempotency_key: idempotency_key.to_string(),
+            entry_count,
+            replayed: true,
+        }));
+    }
+
+    if let Some(row) = sqlx::query(
+        "SELECT id, payload_hash FROM transactions WHERE idempotency_key = $1",
+    )
+    .bind(idempotency_key)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let existing_hash: Option<Uuid> = row.get("payload_hash");
+        ensure_idempotency_hash(existing_hash, payload_hash, idempotency_key)?;
+        let existing_id: Uuid = row.get("id");
+        return Ok(Some(PostedTransaction {
+            transaction_id: existing_id,
+            idempotency_key: idempotency_key.to_string(),
+            entry_count,
+            replayed: true,
+        }));
+    }
+
+    Ok(None)
 }
 
 async fn finish_transaction<T>(
@@ -2075,12 +2263,7 @@ impl LedgerRepository {
         let old_rate = if legacy_replay {
             original_rate.clone()
         } else {
-            sqlx::query("SELECT basis_rate FROM fx_valuation_state WHERE transaction_id = $1")
-                .bind(cmd.transaction_id)
-                .fetch_optional(&mut **tx)
-                .await?
-                .map(|row| row.get::<String, _>("basis_rate"))
-                .unwrap_or(original_rate)
+            fx_valuation_basis_tx(tx, cmd.transaction_id, from_amount, &original_rate, None).await?
         };
         let to_currency = fx
             .get("to_currency")
@@ -2196,17 +2379,23 @@ impl LedgerRepository {
         };
 
         let posted = self.post_transaction_tx(tx, &correction).await?;
-        if !legacy_replay {
+        if !legacy_replay && !posted.replayed {
             sqlx::query(
                 r#"
-                INSERT INTO fx_valuation_state (transaction_id, basis_rate, updated_at)
-                VALUES ($1, $2, NOW())
-                ON CONFLICT (transaction_id) DO UPDATE
-                SET basis_rate = EXCLUDED.basis_rate, updated_at = NOW()
+                INSERT INTO fx_revaluation_corrections (
+                    correction_transaction_id,
+                    original_transaction_id,
+                    old_rate,
+                    new_rate,
+                    delta
+                ) VALUES ($1, $2, $3, $4, $5)
                 "#,
             )
+            .bind(posted.transaction_id)
             .bind(cmd.transaction_id)
+            .bind(&old_rate)
             .bind(&cmd.new_rate)
+            .bind(delta)
             .execute(&mut **tx)
             .await?;
         }
@@ -2262,85 +2451,60 @@ impl LedgerRepository {
             });
         }
 
-        if let Some(row) = sqlx::query(
-            r#"
-            SELECT tr.reversal_transaction_id, t.idempotency_key AS reversal_idempotency_key, t.payload_hash
-            FROM transaction_reversals tr
-            JOIN transactions t ON t.id = tr.reversal_transaction_id
-            WHERE tr.original_transaction_id = $1
-            "#,
+        if let Some(existing) = reversal_replay_tx(
+            tx,
+            cmd.transaction_id,
+            &cmd.idempotency_key,
+            payload_hash,
+            reversal_entries.len(),
         )
-        .bind(cmd.transaction_id)
-        .fetch_optional(&mut **tx)
         .await?
         {
-            let existing_key: String = row.get("reversal_idempotency_key");
-            if existing_key == cmd.idempotency_key {
-                let existing_hash: Option<Uuid> = row.get("payload_hash");
-                ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
-            }
-            let existing_id: Uuid = row.get("reversal_transaction_id");
-            return Ok(PostedTransaction {
-                transaction_id: existing_id,
-                idempotency_key: cmd.idempotency_key.clone(),
-                entry_count: reversal_entries.len(),
-                replayed: true,
-            });
+            return Ok(existing);
         }
 
-        if let Some(row) = sqlx::query(
-            "SELECT id, payload_hash FROM transactions WHERE idempotency_key = $1",
-        )
-        .bind(&cmd.idempotency_key)
-        .fetch_optional(&mut **tx)
-        .await?
-        {
-            let existing_hash: Option<Uuid> = row.get("payload_hash");
-            ensure_idempotency_hash(existing_hash, payload_hash, &cmd.idempotency_key)?;
-            let existing_id: Uuid = row.get("id");
-            return Ok(PostedTransaction {
-                transaction_id: existing_id,
-                idempotency_key: cmd.idempotency_key.clone(),
-                entry_count: reversal_entries.len(),
-                replayed: true,
-            });
-        }
-
-        let original_metadata: serde_json::Value = sqlx::query_scalar(
-            "SELECT metadata FROM transactions WHERE id = $1",
-        )
-        .bind(cmd.transaction_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .unwrap_or(serde_json::Value::Null);
-        let is_revaluation_correction = original_metadata
-            .pointer("/revaluation/original_transaction_id")
-            .is_some();
-        let is_reversal_of_correction = if let Some(correction_id) = original_metadata
-            .pointer("/reversal/original_transaction_id")
-            .and_then(|value| value.as_str())
-            .and_then(|value| Uuid::parse_str(value).ok())
-        {
-            sqlx::query_scalar::<_, serde_json::Value>(
-                "SELECT metadata FROM transactions WHERE id = $1",
+        if let Some(context) = fx_reversal_context_tx(tx, cmd.transaction_id).await? {
+            let row = sqlx::query("SELECT metadata FROM transactions WHERE id = $1 FOR UPDATE")
+                .bind(context.original_transaction_id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| LedgerError::Validation("transaction not found".into()))?;
+            if let Some(existing) = reversal_replay_tx(
+                tx,
+                cmd.transaction_id,
+                &cmd.idempotency_key,
+                payload_hash,
+                reversal_entries.len(),
             )
-            .bind(correction_id)
-            .fetch_optional(&mut **tx)
             .await?
-            .map(|metadata| {
-                metadata
-                    .pointer("/revaluation/original_transaction_id")
-                    .is_some()
-            })
-            .unwrap_or(false)
-        } else {
-            false
-        };
-        if is_revaluation_correction || is_reversal_of_correction {
-            return Err(LedgerError::Validation(
-                "revaluation corrections cannot be reversed; revalue to the desired rate instead"
-                    .into(),
-            ));
+            {
+                return Ok(existing);
+            }
+            let metadata: serde_json::Value = row.get("metadata");
+            let fx = metadata.get("fx").ok_or_else(|| {
+                LedgerError::Validation("transaction is not an FX transaction".into())
+            })?;
+            let from_amount = fx
+                .get("from_amount")
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| {
+                    LedgerError::Validation("FX metadata is missing from_amount".into())
+                })?;
+            let original_rate = fx
+                .get("exchange_rate")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| {
+                    LedgerError::Validation("FX metadata is missing exchange_rate".into())
+                })?
+                .to_string();
+            fx_valuation_basis_tx(
+                tx,
+                context.original_transaction_id,
+                from_amount,
+                &original_rate,
+                context.correction_transaction_id,
+            )
+            .await?;
         }
 
         let mut net_deltas: BTreeMap<&str, (&str, i64)> = BTreeMap::new();

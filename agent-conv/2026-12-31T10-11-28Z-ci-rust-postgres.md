@@ -16,8 +16,8 @@ The Rust job runs `cargo check --all-targets`, `cargo test --all-targets --quiet
 - `cargo test --all-targets --quiet` — **27 passed; 0 failed** across the library and binary test harnesses.
 - The exact credential-free PostgreSQL test sequence on fresh loopback cluster `127.0.0.1:55456/postgres` — **all passed**: `fx_revaluation_legacy_e2e_test`, `fx_revaluation_e2e_test`, `relay_guard_e2e_test`, `atomic_journal_e2e_test`, `consumer_batch_e2e_test`, `balance_e2e_test`, `reversal_e2e_test`, `idempotency_e2e_test`, `trial_balance_e2e_test`, `failsafe_e2e_test`, and `writer_fencing_e2e_test`.
 - `git diff --check` — **passed** after the credential-free workflow edit.
-- GitHub Actions execution is **pending** until this workflow is pushed to PR #41.
+- GitHub Actions run [52945912023](https://github.com/arksocial/ledger-core/actions/runs/52945912023) on PR #41 — **passed**: `Rust checks` completed in 2m0s and `PostgreSQL e2e` completed in 1m35s; both jobs succeeded.
 
 ## Full final response
 
-Added a focused Rust and PostgreSQL CI workflow to PR #41. It uses disposable GitHub-hosted service infrastructure, runs the Rust checks and the complete PostgreSQL e2e sequence, and leaves RabbitMQ/full-pipeline coverage for a separate increment. Local YAML, Rust, PostgreSQL, and diff validation passed; GitHub Actions results will be recorded after the workflow runs.
+Added a focused Rust and PostgreSQL CI workflow to [PR #41](https://github.com/arksocial/ledger-core/pull/41). It uses disposable GitHub-hosted service infrastructure, runs the Rust checks and the complete PostgreSQL e2e sequence, and leaves RabbitMQ/full-pipeline coverage for a separate increment. Local YAML, Rust, PostgreSQL, and diff validation passed. GitHub Actions run 52945912023 also passed both jobs, so PR #41 now has automated Rust and PostgreSQL checks. RabbitMQ/full-pipeline coverage remains the next CI increment.

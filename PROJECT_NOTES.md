@@ -59,11 +59,11 @@ Stores a time-stamped exchange rate in `fx_rates` with base currency, quote curr
 
 ### `revalue_fx_transaction`
 
-Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived on read from the original rate plus active correction rate transitions; a recursive reversal walk determines which corrections are active. `fx_valuation_state` (migration 0014) remains for compatibility but is not read or written. Existing per-correction rounding is preserved; the basis is transition state rather than a balance-derived rate.
+Revalues an existing FX transaction at a new rate and posts an idempotent correction transaction. The correction adjusts the destination account, records P&L, and offsets the FX clearing account. Revaluation uses a single currency — the target currency — so the P&L account must use that currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived on read from the original rate plus active correction rate transitions in the immutable `fx_revaluation_corrections` registry (migration 0015); a recursive reversal walk determines which corrections are active. Only the revaluation path writes registry rows, and migration 0015 backfills legacy corrections after validating their rates, deltas, original FX transaction, currencies, and journal shape. Arbitrary transaction metadata is not correction identity. `fx_valuation_state` (migration 0014) remains for compatibility but is not read or written. Existing per-correction rounding is preserved; the basis is transition state rather than a balance-derived rate.
 
 ### `reverse_transaction`
 
-Reverses any existing transaction by posting an atomic correction that negates the original entries. The correction metadata links to the original transaction, and attempting to reverse the same transaction again returns the existing reversal. Revaluation corrections and reversals of them are supported; reversing a correction toggles its contribution to the derived basis, and reversing that reversal toggles it back. Replay checks are repeated after locking the original FX transaction so concurrent reversals cannot both post. Legacy reversal replays remain idempotent, and original FX transaction reversal behavior is unchanged.
+Reverses any existing transaction by posting an atomic correction that negates the original entries. The correction metadata links to the original transaction, and attempting to reverse the same transaction again returns the existing reversal. Revaluation corrections and reversals of them are supported through the correction registry rather than caller-controlled metadata; reversing a correction toggles its contribution to the derived basis, and reversing that reversal toggles it back. Replay checks are repeated after locking the original FX transaction so concurrent reversals cannot both post. Legacy reversal replays remain idempotent, and original FX transaction reversal behavior is unchanged.
 
 ## Database Model
 
@@ -74,6 +74,7 @@ The schema has six main tables:
 - `entries`: immutable double-entry legs with non-zero signed amounts, per-entry currency, and `balance_after` snapshots.
 - `fx_rates`: time-stamped exchange rates by base/quote currency, source, and effective time.
 - `transaction_reversals`: one-to-one mapping between an original transaction and its reversal, enforced by a primary-key constraint.
+- `fx_revaluation_corrections`: append-only revaluation event registry written atomically by the revaluation path and backfilled from validated legacy correction journals by migration 0015.
 - `fx_valuation_state`: legacy basis table retained by migration 0014; current revaluation derives basis from correction history instead.
 - `fund_holds`: idempotent fund reservations with held/released states and payload hash for new records.
 - `writer_leadership`: singleton owner, fencing token, lease expiry, and heartbeat used for cross-process writer exclusion.

@@ -26,9 +26,17 @@ async fn main() -> anyhow::Result<()> {
     let fx_from = format!("user:fxreval:from:{short_id}");
     let fx_to = format!("user:fxreval:to:{short_id}");
     let pnl = format!("user:fxreval:pnl:{short_id}");
+    let spoof_a = format!("user:fxreval:spoof_a:{short_id}");
+    let spoof_b = format!("user:fxreval:spoof_b:{short_id}");
     let clearing_prefix = format!("fx:fxreval:{short_id}");
 
-    for (code, currency) in [(&fx_from, "USD"), (&fx_to, "IDR"), (&pnl, "IDR")] {
+    for (code, currency) in [
+        (&fx_from, "USD"),
+        (&fx_to, "IDR"),
+        (&pnl, "IDR"),
+        (&spoof_a, "IDR"),
+        (&spoof_b, "IDR"),
+    ] {
         repo.create_account(&CreateAccountCmd {
             code: code.clone(),
             currency: currency.into(),
@@ -54,6 +62,43 @@ async fn main() -> anyhow::Result<()> {
             metadata: serde_json::json!({}),
         })
         .await?;
+
+    let spoof = repo
+        .post_transaction(&PostTransactionCmd {
+            idempotency_key: format!("fxreval:spoof:{short_id}"),
+            currency: "IDR".into(),
+            description: "ordinary transaction with forged revaluation metadata".into(),
+            metadata: serde_json::json!({
+                "revaluation": {
+                    "original_transaction_id": fx.transaction_id,
+                    "old_rate": "16000.00",
+                    "new_rate": "16000.001",
+                    "delta": 1
+                }
+            }),
+            expires_at: None,
+            entries: vec![
+                EntryInput {
+                    account_code: spoof_a.clone(),
+                    amount: 1,
+                },
+                EntryInput {
+                    account_code: spoof_b.clone(),
+                    amount: -1,
+                },
+            ],
+        })
+        .await?;
+    let spoof_registered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM fx_revaluation_corrections WHERE correction_transaction_id = $1)",
+    )
+    .bind(spoof.transaction_id)
+    .fetch_one(&pool)
+    .await?;
+    anyhow::ensure!(
+        !spoof_registered,
+        "forged metadata must not create an FX correction registry row"
+    );
 
     let revalue = |key: String, new_rate: &str| RevalueFxTransactionCmd {
         idempotency_key: key,
@@ -244,6 +289,18 @@ async fn main() -> anyhow::Result<()> {
         !regular_reversal.replayed,
         "regular transaction reversal must still succeed"
     );
+    let spoof_reversal = repo
+        .reverse_transaction(&ReverseTransactionCmd {
+            idempotency_key: format!("fxreval:reverse-spoof:{short_id}"),
+            transaction_id: spoof.transaction_id,
+            description: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .await?;
+    anyhow::ensure!(
+        !spoof_reversal.replayed,
+        "forged metadata must not make an ordinary transaction an FX correction"
+    );
 
     println!(
         "r1={} r2={} r3={} r4={} r5={}",
@@ -260,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
     println!("derived_basis_after_correction_reversal=ok");
     println!("reversal_of_reversal_restores_basis=ok");
     println!("concurrent_correction_reversal_replay=ok");
+    println!("forged_metadata_ignored=ok");
     println!("regular_reversal_still_works=ok");
     Ok(())
 }

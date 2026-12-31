@@ -183,13 +183,13 @@ async fn fx_reversal_context_tx(
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| LedgerError::Validation("transaction not found".into()))?;
-        if let Some(original) = metadata
-            .pointer("/revaluation/original_transaction_id")
-            .and_then(|value| value.as_str())
+        if let Some(original_transaction_id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT original_transaction_id FROM fx_revaluation_corrections WHERE correction_transaction_id = $1",
+        )
+        .bind(current)
+        .fetch_optional(&mut **tx)
+        .await?
         {
-            let original_transaction_id = Uuid::parse_str(original).map_err(|_| {
-                LedgerError::Validation("invalid FX revaluation original transaction ID".into())
-            })?;
             return Ok(Some(FxReversalContext {
                 original_transaction_id,
                 correction_transaction_id: Some(current),
@@ -215,9 +215,9 @@ async fn fx_valuation_basis_tx(
     let rows = sqlx::query(
         r#"
         WITH RECURSIVE correction_rows AS (
-            SELECT id, metadata, created_at
-            FROM transactions
-            WHERE metadata #>> '{revaluation,original_transaction_id}' = $1
+            SELECT correction_transaction_id AS id, old_rate, new_rate, delta, created_at
+            FROM fx_revaluation_corrections
+            WHERE original_transaction_id = $1
         ),
         reversal_walk AS (
             SELECT cr.id AS correction_id, cr.id AS current_id, 0 AS reversal_count,
@@ -239,44 +239,25 @@ async fn fx_valuation_basis_tx(
                 WHERE tr.original_transaction_id = rw.current_id
             )
         )
-        SELECT cr.id, cr.metadata, tr.reversal_count
+        SELECT cr.id, cr.old_rate, cr.new_rate, cr.delta, tr.reversal_count
         FROM correction_rows cr
         LEFT JOIN terminal_reversals tr ON tr.correction_id = cr.id
         ORDER BY cr.created_at, cr.id
         "#,
     )
-    .bind(original_transaction_id.to_string())
+    .bind(original_transaction_id)
     .fetch_all(&mut **tx)
     .await?;
     let mut transitions = Vec::with_capacity(rows.len());
     let mut toggled = false;
     for row in rows {
         let correction_id: Uuid = row.get("id");
-        let metadata: serde_json::Value = row.get("metadata");
-        let revaluation = metadata.get("revaluation").ok_or_else(|| {
-            LedgerError::Validation("invalid FX revaluation correction metadata".into())
-        })?;
-        let old_rate = revaluation
-            .get("old_rate")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| {
-                LedgerError::Validation("FX revaluation correction is missing old_rate".into())
-            })?;
-        let new_rate = revaluation
-            .get("new_rate")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| {
-                LedgerError::Validation("FX revaluation correction is missing new_rate".into())
-            })?;
-        let delta = revaluation
-            .get("delta")
-            .and_then(|value| value.as_i64())
-            .ok_or_else(|| {
-                LedgerError::Validation("FX revaluation correction is missing delta".into())
-            })?;
-        if fx_revaluation_delta(from_amount, old_rate, new_rate)? != delta {
+        let old_rate: String = row.get("old_rate");
+        let new_rate: String = row.get("new_rate");
+        let delta: i64 = row.get("delta");
+        if fx_revaluation_delta(from_amount, &old_rate, &new_rate)? != delta {
             return Err(LedgerError::Validation(
-                "FX revaluation correction delta does not match its metadata".into(),
+                "FX revaluation correction delta does not match its registry record".into(),
             ));
         }
         let reversal_count: Option<i32> = row.get("reversal_count");
@@ -289,7 +270,7 @@ async fn fx_valuation_basis_tx(
             toggled = true;
         }
         if active {
-            transitions.push((old_rate.to_string(), new_rate.to_string()));
+            transitions.push((old_rate, new_rate));
         }
     }
     if toggle_correction.is_some() && !toggled {
@@ -2397,7 +2378,28 @@ impl LedgerRepository {
             ],
         };
 
-        self.post_transaction_tx(tx, &correction).await
+        let posted = self.post_transaction_tx(tx, &correction).await?;
+        if !legacy_replay && !posted.replayed {
+            sqlx::query(
+                r#"
+                INSERT INTO fx_revaluation_corrections (
+                    correction_transaction_id,
+                    original_transaction_id,
+                    old_rate,
+                    new_rate,
+                    delta
+                ) VALUES ($1, $2, $3, $4, $5)
+                "#,
+            )
+            .bind(posted.transaction_id)
+            .bind(cmd.transaction_id)
+            .bind(&old_rate)
+            .bind(&cmd.new_rate)
+            .bind(delta)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(posted)
     }
 
     pub async fn reverse_transaction(

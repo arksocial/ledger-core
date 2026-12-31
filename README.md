@@ -101,7 +101,7 @@ Revalue an FX transaction:
 }
 ```
 
-Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived from immutable correction history: the original `exchange_rate` plus the sum of `new_rate - old_rate` for corrections with an even reversal count. Reversing a correction excludes its transition; reversing that reversal restores it. `fx_valuation_state` (migration 0014) is retained for compatibility but is no longer read or written. Each correction keeps the existing per-correction minor-unit rounding rule; the derived basis is rate-transition state, not a recalculation of account balances.
+Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived from the immutable `fx_revaluation_corrections` event registry (migration 0015), which is written only by the revaluation path: the original `exchange_rate` plus the sum of `new_rate - old_rate` for corrections with an even reversal count. Reversing a correction excludes its transition; reversing that reversal restores it. Arbitrary transaction metadata is not treated as correction identity. `fx_valuation_state` (migration 0014) is retained for compatibility but is no longer read or written. Each correction keeps the existing per-correction minor-unit rounding rule; the derived basis is rate-transition state, not a recalculation of account balances.
 
 Reverse a transaction:
 ```json
@@ -112,7 +112,7 @@ Reverse a transaction:
 }
 ```
 
-Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing reversal. Revaluation corrections and reversals of them are supported: the derived basis follows reversal parity, including reversal-of-reversal. Legacy reversal replays remain idempotent, and original FX transaction reversal behavior is unchanged.
+Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing reversal. Revaluation corrections and reversals of them are supported through the correction registry rather than caller-controlled metadata: the derived basis follows reversal parity, including reversal-of-reversal. Legacy reversal replays remain idempotent, and original FX transaction reversal behavior is unchanged.
 
 Hold funds against an available balance:
 ```json

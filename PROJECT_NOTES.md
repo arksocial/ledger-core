@@ -98,7 +98,7 @@ Important invariants:
 
 - Permanent validation and business errors preserve a permanent receipt and are nacked without requeue, routing messages to the DLQ.
 - Ordinary duplicate commands return the stored receipt. A confirmed DLQ replay adds `x-ledger-replay: true`, allowing a permanently failed command to be retried after its cause is fixed.
-- New transaction and hold records bind domain idempotency keys to payload hashes; changed payloads are rejected. Legacy rows without hashes retain their previous replay behavior.
+- New transaction and hold records bind domain idempotency keys to payload hashes; changed payloads are rejected. Legacy rows without hashes fail closed with a validation error requiring manual review instead of retaining replay behavior.
 - API commands without an explicit identity receive a deterministic UUID derived from the payload hash; nil command and header IDs are rejected.
 - Transient database and infrastructure errors use persistent retry counts, exponential backoff, and bounded requeue attempts before DLQ routing.
 - Invalid JSON messages are sent to the DLQ.

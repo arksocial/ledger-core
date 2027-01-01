@@ -120,7 +120,7 @@ FX revaluation applies only the incremental rate change since the current valuat
 
 Posted journals are not edited or deleted. A reversal creates a new balanced journal that negates the original entries and links back to the original transaction. Repeated reversal requests return the existing verified reversal rather than posting a second one.
 
-Idempotency is enforced at both command and domain levels. Reusing a key with a different payload is rejected where payload hashes are stored. A duplicate command returns its durable receipt.
+Idempotency is enforced at both command and domain levels. Reusing a key with a different payload is rejected. Rows without a stored payload hash fail closed for manual review instead of being treated as verified replays. A duplicate command with a verified matching payload returns its durable receipt.
 
 ## Command examples
 

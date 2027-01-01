@@ -152,6 +152,42 @@ async fn main() -> anyhow::Result<()> {
     let restored = reports::trial_balance(&pool, "XXX").await?;
     anyhow::ensure!(restored.reconciled, "drift fixture should be cleaned up");
 
+    sqlx::query(
+        "UPDATE fund_holds SET amount = amount + 1
+         WHERE account_id = (SELECT id FROM accounts WHERE code = $1)
+           AND status = 'held'",
+    )
+    .bind(&a)
+    .execute(&pool)
+    .await?;
+    let hold_drifted = reports::trial_balance(&pool, "XXX").await?;
+    anyhow::ensure!(
+        hold_drifted.totals.hold_mismatches >= 1,
+        "hold drift should be detected"
+    );
+    anyhow::ensure!(
+        !hold_drifted.reconciled,
+        "hold drift should fail reconciliation"
+    );
+    anyhow::ensure!(
+        hold_drifted.totals.balanced,
+        "hold drift should not change journal balancing"
+    );
+    sqlx::query(
+        "UPDATE fund_holds SET amount = amount - 1
+         WHERE account_id = (SELECT id FROM accounts WHERE code = $1)
+           AND status = 'held'",
+    )
+    .bind(&a)
+    .execute(&pool)
+    .await?;
+    let hold_restored = reports::trial_balance(&pool, "XXX").await?;
+    anyhow::ensure!(
+        hold_restored.reconciled,
+        "hold drift fixture should be cleaned up"
+    );
+    println!("trial_balance_hold_drift_detected=ok");
+
     let snapshot_account = format!("user:trial:snapshot:{short_id}");
     repo.create_account(&CreateAccountCmd {
         code: snapshot_account.clone(),

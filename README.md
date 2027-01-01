@@ -1,78 +1,180 @@
 # ledger-core
 
-## Summary
+A compact, durable double-entry ledger engine written in Rust.
 
-A minimalist double-entry ledger engine built with **Rust**, **PostgreSQL**, and **RabbitMQ**. It provides atomic, idempotent ledger mutations through a durable command pipeline, with immutable journal history, database-backed writer fencing, and explicit FX valuation and reversal handling.
+`ledger-core` is the accounting core for systems that need reliable money movement without embedding an entire banking application inside the ledger. It exposes a command-oriented interface for account management, journal posting, holds, reversals, and foreign-exchange operations. PostgreSQL is the accounting source of truth; RabbitMQ provides durable command delivery; a database-elected, fenced single writer applies ledger mutations.
 
-The repository includes PostgreSQL and RabbitMQ integration tests, REST API end-to-end coverage, and an optional full-pipeline benchmark.
+> **Design priority:** accounting correctness and recoverability first, then throughput. The engine does not claim exactly-once message delivery. It uses at-least-once delivery, durable receipts, idempotency, and atomic database transactions to prevent duplicate accounting effects.
+
+## At a glance
+
+| Area | Implementation |
+| --- | --- |
+| Language | Rust 2021 (minimum Rust 1.80) |
+| Ledger database | PostgreSQL |
+| Command transport | RabbitMQ |
+| Persistence model | Immutable double-entry journal, integer minor units |
+| Writer coordination | PostgreSQL lease, fencing token, shared failsafe |
+| API | Authenticated HTTP JSON API (optional) |
+| Local environment | Docker Compose |
+| Tests | Rust unit/integration tests, end-to-end binaries, REST API E2E |
+
+## What it is — and what it is not
+
+**It is:**
+- A low-level ledger engine that owns journal integrity, balances, idempotency, and durable command execution.
+- A foundation that a bank, fintech, or other financial system can integrate behind its own product, customer, and workflow layers.
+- Designed around explicit accounting operations and database-enforced invariants.
+
+**It is not:**
+- A complete core banking system, customer-management platform, payment switch, or banking product.
+- A general accounting-policy or regulatory-compliance package. Institution- and jurisdiction-specific accounting policy belongs in an integration or policy layer.
+- A horizontally parallel ledger writer. The current execution model deliberately serializes ledger commands through one elected writer.
 
 ## Architecture
 
-```
-API -> PostgreSQL command outbox -> Outbox relay -> RabbitMQ -> Durable single-writer -> PostgreSQL ledger + receipts
-                                      |                         |
-                                      +-> confirmed publish     +-> permanent failure -> DLQ
-                                                                  transient failure -> bounded retry
-```
-
-The engine election is backed by the PostgreSQL `writer_leadership` row. Only the current lease holder consumes commands, and every fenced ledger mutation revalidates ownership while holding the leadership row lock through commit. The shared `writer_failsafe` row persists reconciliation pause state across instances and is checked again at commit. The outbox relay uses a PostgreSQL advisory lock so only one relay instance publishes at a time; additional instances stand by.
-
-## Core schema and durability/coordination tables
-
-1. `accounts` — account identity, ISO currency, minor-unit `BIGINT` balance, `held_balance`, `available_balance = balance - held_balance`, `status`, `allow_negative`, optimistic `version`.
-2. `transactions` — immutable journal header with `UNIQUE(idempotency_key)` and payload hash for new records.
-3. `entries` — immutable double-entry legs (`amount <> 0`, signed sum per transaction = 0) with ordered, transaction-local `balance_after` snapshots. For repeated account references, funds constraints are evaluated against the journal’s final net balance; intermediate snapshots are not committed account states.
-4. `fx_rates` — time-stamped exchange rates by base/quote currency, source, and effective time.
-5. `transaction_reversals` — one-to-one mapping between an original transaction and its reversal.
-6. `fund_holds` — idempotent fund reservations with `held` and `released` states and payload hash for new records.
-7. `command_outbox` — durable API commands awaiting confirmed RabbitMQ publication.
-8. `command_receipts` — atomic command outcomes and permanent-failure receipts.
-9. `command_attempts` — persistent transient retry counts.
-10. `writer_leadership` — singleton writer owner, monotonically increasing fencing token, lease expiry, and heartbeat.
-11. `fx_revaluation_corrections` and `fx_revaluation_correction_review` — verified correction history and manual-review records.
-12. `fx_transaction_provenance_review` and `transaction_reversal_review` — legacy provenance review records.
-13. `writer_failsafe` — shared database-backed reconciliation pause state.
-
-Migration 0017 also enforces entry/account currency agreement on inserts and prevents truncation of immutable transactions and entries.
-
-Accounts can be `active`, `frozen`, or `closed`. Frozen accounts reject debits but accept credits. Closed accounts reject all entries and are terminal. An account can close only when its ledger balance and held balance are both zero.
-
-## Quick Start
-
-```bash
-cp .env.example .env
-make up
-make run
+```text
+                         command intake
+Client ──HTTP──> API ──transaction──> PostgreSQL command_outbox
+                                         │
+                                         ▼
+                                   Outbox relay
+                                         │ confirmed publish
+                                         ▼
+                                      RabbitMQ
+                                         │
+                                         ▼
+                              Elected single writer
+                                         │
+                              fenced DB transaction
+                                         ▼
+                         PostgreSQL ledger + receipt
+                                         │
+                                  ACK / DLQ
 ```
 
-## Sample Commands (JSON command bodies)
+The API writes a command to the PostgreSQL outbox before acknowledging intake. The relay publishes pending commands to RabbitMQ and marks them sent only after broker confirmation. The consumer executes commands against PostgreSQL and stores the command receipt in the same database transaction as the ledger mutation.
 
-Create account:
+### Why a single writer?
+
+The current design favors a simple, globally ordered mutation path over concurrent writers contending on shared accounts. Leadership is coordinated through a singleton `writer_leadership` row:
+
+1. Engine instances compete for a database-backed lease.
+2. Only the current lease holder consumes ledger commands.
+3. Each ledger write transaction validates the owner and lease while holding the leadership row lock, then validates again immediately before commit.
+4. A takeover advances a monotonically increasing fencing token. A stale owner cannot commit after a newer owner takes over.
+5. A shared `writer_failsafe` row pauses writes when reconciliation or infrastructure health requires intervention.
+
+This is a database-enforced cross-process guarantee, not merely a sequential loop or an in-memory mutex. `LedgerRepository::new` enables fencing. `new_unfenced` is for isolated tests and benchmarks only; it must not be used as a production writer.
+
+### Delivery and recovery model
+
+- Command intake is durable before the API returns `202 Accepted`.
+- Outbox publication uses broker confirmations and mandatory routing.
+- Delivery is **at least once**. A crash between broker confirmation and outbox status update can cause a duplicate publish.
+- Command IDs, payload hashes, domain idempotency keys, and atomic receipts make duplicate execution safe.
+- Permanent business/validation failures are recorded and routed to the dead-letter queue (DLQ).
+- Transient infrastructure failures use persistent retry counts, bounded retries, backoff, and circuit breakers.
+- Reconciliation failures pause the writer. Resume is an explicit authenticated operator action after checks pass.
+
+## Ledger capabilities
+
+### Accounts and balances
+
+- Create accounts with a unique account code and three-letter ISO currency.
+- Track ledger balance, held balance, available balance, account status, and optimistic version.
+- Support optional negative balances through explicit account configuration.
+- Freeze an account to reject debits while still accepting credits.
+- Close an account only when its ledger and held balances are both zero; closed accounts are terminal.
+
+Amounts are signed 64-bit integers in the currency's minor units. Money arithmetic uses checked integer operations, not floating point.
+
+### Double-entry transactions
+
+- Post a journal with at least two non-zero entries.
+- Require entries to balance to zero within each transaction currency.
+- Enforce account existence and currency agreement.
+- Keep transaction headers and entries immutable.
+- Use deterministic account-lock ordering for multi-account operations.
+- Support single and sequential batch posting.
+
+Repeated references to the same account in one journal are supported. The engine aggregates each account's deltas using checked arithmetic and validates funds against the **final net balance**. Original entry order and transaction-local `balance_after` snapshots are retained, but intermediate snapshots are not treated as committed account states. Each touched account version increments once per accepted journal.
+
+### Holds
+
+- Reserve funds against an active account's available balance.
+- Release a hold idempotently.
+- Prevent transactions from consuming held funds, including when negative balances are enabled.
+- Bind new hold idempotency keys to payload hashes.
+
+### Foreign exchange
+
+- Store time-stamped FX rates with source and optional effective time.
+- Post cross-currency transactions using per-currency clearing entries.
+- Revalue an existing FX transaction by posting a target-currency correction with a P&L leg.
+- Reverse regular and verified FX transactions.
+
+FX revaluation applies only the incremental rate change since the current valuation basis. The basis is derived from the immutable, verified correction registry rather than repeatedly applying the original-to-current cumulative difference. Reversal parity determines whether a correction contributes to that basis. Legacy rows without sufficient durable provenance fail closed and are recorded for manual review.
+
+### Reversals and idempotency
+
+Posted journals are not edited or deleted. A reversal creates a new balanced journal that negates the original entries and links back to the original transaction. Repeated reversal requests return the existing verified reversal rather than posting a second one.
+
+Idempotency is enforced at both command and domain levels. Reusing a key with a different payload is rejected where payload hashes are stored. A duplicate command returns its durable receipt.
+
+## Command examples
+
+Commands are JSON objects sent through `POST /commands`. The API accepts a command directly or an envelope with an explicit `command_id`.
+
+Create an account:
+
 ```json
 {
   "type": "create_account",
-  "code": "user:alice",
+  "code": "customer:alice",
   "currency": "USD",
   "allow_negative": false
 }
 ```
 
-Post balanced transaction:
+Post a balanced transaction (amounts are minor units):
+
 ```json
 {
   "type": "post_transaction",
-  "idempotency_key": "tx-0001",
+  "idempotency_key": "transfer-0001",
   "currency": "USD",
   "description": "Alice pays Bob",
-  "metadata": { "order_id": "ord-42" },
   "entries": [
-    { "account_code": "user:alice", "amount": -1000 },
-    { "account_code": "user:bob", "amount": 1000 }
+    { "account_code": "customer:alice", "amount": -1250 },
+    { "account_code": "customer:bob", "amount": 1250 }
   ]
 }
 ```
 
+Place a hold:
+
+```json
+{
+  "type": "hold_funds",
+  "idempotency_key": "hold-0001",
+  "account_code": "customer:alice",
+  "amount": 500
+}
+```
+
+Reverse a posted transaction:
+
+```json
+{
+  "type": "reverse_transaction",
+  "idempotency_key": "reversal-0001",
+  "transaction_id": "00000000-0000-0000-0000-000000000000"
+}
+```
+
 Set an FX rate:
+
 ```json
 {
   "type": "set_fx_rate",
@@ -84,14 +186,15 @@ Set an FX rate:
 ```
 
 Post an FX transaction:
+
 ```json
 {
   "type": "post_fx_transaction",
   "idempotency_key": "fx-0001",
-  "from_account_code": "user:alice:usd",
+  "from_account_code": "customer:alice:usd",
   "from_currency": "USD",
   "from_amount": 1000,
-  "to_account_code": "user:budi:idr",
+  "to_account_code": "customer:alice:idr",
   "to_currency": "IDR",
   "to_amount": 16000000,
   "exchange_rate": "16000.00",
@@ -99,253 +202,143 @@ Post an FX transaction:
 }
 ```
 
-Revalue an FX transaction:
-```json
-{
-  "type": "revalue_fx_transaction",
-  "idempotency_key": "fx-reval-0001",
-  "transaction_id": "<original-fx-transaction-uuid>",
-  "new_rate": "16100.00",
-  "pnl_account_code": "asset:fx_pnl:idr"
-}
-```
-
-Revaluation posts a single-currency correction in the target currency. The P&L account must use the target currency. Repeated revaluations apply only the incremental change since the current valuation basis. The basis is derived from the immutable `fx_revaluation_corrections` event registry (migration 0015), which is written only by the revaluation path: the original `exchange_rate` plus the sum of `new_rate - old_rate` for verified corrections with an even reversal count. Reversing a correction excludes its transition; reversing that reversal restores it. Migration 0015 backfills legacy corrections only when a successful, non-replay `revalue_fx_transaction` receipt links to the correction id and idempotency key; an outbox row is not required for legacy broker commands. Migration 0016 additionally requires durable provenance for both the original FX transaction and the correction before marking an existing registry row verified. New direct FX posts carry a server-controlled `fx_provenance_verified` flag; caller-supplied metadata markers are not proof. Unverified legacy FX, correction, and reversal rows fail closed and are recorded in the provenance review tables for manual review. Arbitrary transaction metadata and journal shape alone are not treated as correction identity. `fx_valuation_state` (migration 0014) is retained for compatibility but is no longer read or written. Each correction keeps the existing per-correction minor-unit rounding rule; the derived basis is rate-transition state, not a recalculation of account balances.
-
-Reverse a transaction:
-```json
-{
-  "type": "reverse_transaction",
-  "idempotency_key": "reversal-0001",
-  "transaction_id": "<original-transaction-uuid>"
-}
-```
-
-Reversal posts an atomic correction that negates the original entries and records the original transaction ID in metadata. Reversing the same transaction again returns the existing verified reversal. Revaluation corrections and reversals of them are supported through the correction registry rather than caller-controlled metadata: the derived basis follows reversal parity, including reversal-of-reversal. New reversals are provenance-verified; unverified legacy reversal replay or classification fails closed and is recorded for manual review. Original FX transaction reversal behavior is unchanged when provenance is verified.
-
-Hold funds against an available balance:
-```json
-{
-  "type": "hold_funds",
-  "idempotency_key": "hold-0001",
-  "account_code": "user:alice",
-  "amount": 400
-}
-```
-
-Release a hold by its ID (repeating the release is idempotent):
-```json
-{
-  "type": "release_hold",
-  "hold_id": "<hold-uuid>"
-}
-```
-
-Change an account state:
-```json
-{
-  "type": "set_account_status",
-  "account_code": "user:alice",
-  "status": "frozen"
-}
-```
-
-Holds require an `active` account and cannot exceed `available_balance`. A transaction cannot reduce an account below its held balance, even when `allow_negative` is enabled.
-
-Regular single and batch posting aggregate repeated account deltas with checked arithmetic. Closed and frozen-account status checks apply to every original entry, while held-funds and non-negative-balance checks apply to each account’s final net balance. Entry order and transaction-local snapshots are preserved, and only the final net balance is committed. Batch commands remain sequential, and each touched account’s version increments once per accepted journal.
+The examples are illustrative command shapes. Use unique identifiers and account codes that exist in your environment.
 
 ## HTTP API
 
-The API is disabled unless `API_TOKEN` is set. `API_ADDR` defaults to `127.0.0.1:8080` and must be a loopback address. All endpoints require `Authorization: Bearer <API_TOKEN>`.
+The HTTP API is optional and is disabled unless `API_TOKEN` is configured. It binds to `127.0.0.1:8080` by default and requires a loopback address. All routes require:
 
-- `POST /commands` — durably enqueue a JSON `LedgerCommand` through the transactional outbox; returns `command_id`.
-- `GET /commands/{command_id}` — command outcome status: `succeeded` (with result), `failed_permanent` (with error), `processing`, or `pending` (accepted, not yet processed); 404 if unknown, 400 for a malformed id.
-- `GET /health` — includes writer pause and per-domain circuit-breaker state (`intake`, `relay`, `consumer`).
-- `GET /metrics` — queue and DLQ depths, operational command counters, latency, and failsafe state.
-- `POST /failsafe/resume` — confirmed operator resume after reconciliation and broker health checks; requires `{"confirm":true}`.
-- `GET /reports/trial-balance?currency=USD` — read-only account and currency reconciliation report.
-- `POST /dlq/replay` — replay up to 100 DLQ messages; requires `{"confirm":true}` and accepts an optional `limit`.
-- `GET /accounts/{code}` — includes `balance`, `held_balance`, `available_balance`, and `status`.
-- `GET /transactions/{id}`
-- `GET /fx-rates?base=USD&quote=IDR`
-
-Example:
-
-```bash
-curl -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8080/health
+```http
+Authorization: Bearer <API_TOKEN>
 ```
 
-Replay confirmed DLQ messages:
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `POST` | `/commands` | Durably enqueue a ledger command; returns a command ID |
+| `GET` | `/commands/{command_id}` | Read command status and its durable result or error |
+| `GET` | `/health` | Engine, writer-pause, and circuit-breaker state |
+| `GET` | `/metrics` | Queue/DLQ depth and operational counters/latency |
+| `POST` | `/failsafe/resume` | Confirmed operator resume after reconciliation |
+| `GET` | `/reports/trial-balance?currency=USD` | Read-only currency reconciliation report |
+| `POST` | `/dlq/replay` | Confirmed, bounded DLQ replay |
+| `GET` | `/accounts/{code}` | Account balance, holds, availability, and status |
+| `GET` | `/transactions/{id}` | Transaction and journal details |
+| `GET` | `/fx-rates?base=USD&quote=IDR` | FX rate lookup |
+
+Enqueue a command:
 
 ```bash
-curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"confirm":true,"limit":100}' http://127.0.0.1:8080/dlq/replay
-```
-
-Replay uses isolated admin channels, serialized replay requests, mandatory routing, and broker-confirmed publishes before acknowledging DLQ messages. Replay requests time out after 30 seconds. Replay is at-least-once; a failure after publish can produce a duplicate, so ledger commands must remain idempotent by their idempotency keys.
-
-### Durable command flow and failsafes
-
-`POST /commands` accepts the existing command JSON and optionally an `Idempotency-Key` UUID header. Without an explicit ID, the API derives a deterministic UUID from the command payload hash so retries without the header remain idempotent. Nil UUIDs are rejected. The API also accepts an envelope with an explicit non-nil identity:
-
-```json
-{
-  "command_id": "<command-uuid>",
-  "command": {
+curl -X POST http://127.0.0.1:8080/commands \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
     "type": "create_account",
-    "code": "user:alice",
+    "code": "customer:alice",
     "currency": "USD"
-  }
-}
+  }'
 ```
 
-The API stores the envelope in `command_outbox` before returning `202`. The relay publishes sequentially with broker confirmation and mandatory routing, collects confirmed command IDs, and marks them `sent` in one bounded batch (up to the existing outbox fetch limit, capped at `1,000`), flushing on batch completion, pause, or error. A crash after publish but before that flush can cause duplicate deliveries for the unmarked batch; the command ID and payload hash make processing idempotent. Delivery remains at-least-once. Reusing an ID with a different payload is rejected. Ordinary duplicate requests return the original receipt; a confirmed DLQ replay adds `x-ledger-replay: true` so a permanently failed command can be retried after correcting its cause.
-
-New transaction and hold records also bind their domain idempotency keys to payload hashes. Reusing one of those keys with a different payload is rejected. Legacy rows without a stored hash retain their previous replay behavior.
-
-The consumer stores each outcome in `command_receipts` in the same database transaction as the ledger mutation. Permanent failures preserve a receipt without committing partial changes; transient failures roll back for retry. `MAX_RETRIES` bounds retries, `RETRY_BACKOFF_MS` controls exponential backoff, and the circuit breaker pauses consumption after repeated infrastructure failures. Business validation outcomes do not reset infrastructure breaker health. Reconciliation query or report errors also pause the writer. While the writer is paused or the circuit is open, `POST /commands` returns `503` and the outbox relay stops publishing to provide backpressure. The confirmed `/failsafe/resume` endpoint performs a fresh reconciliation with a 30-second timeout and a bounded broker health check, and resumes only when both are clean.
-
-When `AMQP_PREFETCH` is greater than `1`, the consumer can collect up to `min(prefetch, 1000)` consecutive regular `post_transaction` deliveries within `CONSUMER_BATCH_TIMEOUT_MS` (default `10` ms) and commit them in one outer PostgreSQL transaction. Each command retains its own savepoint, receipt, idempotency check, and ordered result. Mixed command types and single-delivery batches use the existing per-command path. A transient batch failure rolls back the outer transaction and falls back to the existing single-command retry flow; no delivery is acknowledged before its durable outcome is known.
-
-Writer leadership uses a database lease rather than a process-local consumer flag. The leader renews its lease while idle and before command processing; contenders do not consume until they win election. Each fenced ledger or retry-metadata transaction locks the singleton leadership row, requires the same owner with an unexpired lease when the transaction starts, and checks ownership and lease again immediately before commit while retaining the lock. An expired owner must explicitly re-enter election, and each takeover advances `fence_token`, so a stale writer cannot commit after another owner takes over. API outbox intake and relay status updates remain available independently of writer leadership. Reconciliation pause/resume state is stored in the shared `writer_failsafe` row rather than process-local memory, and fenced writers check it at transaction start and commit. Multi-relay coordination remains a separate follow-up.
-
-`WRITER_LEASE_MS` defaults to `30000`; `WRITER_HEARTBEAT_MS` defaults to `10000`. Startup rejects a non-positive lease or heartbeat, or a heartbeat that is not shorter than the lease. `LedgerRepository::new` defaults to fenced mode with a 30-second lease; isolated tests and benchmarks explicitly use `new_unfenced` and must not be used as production writers.
-
-During an upgrade, drain old unfenced consumers before starting fenced instances; old binaries do not participate in leader election. Isolated unfenced tests and benchmarks require a separate database with no active engine.
-
-### Operational metrics
-
-`GET /metrics` preserves the existing `queue` and `dlq` objects and adds an `operational` object. Its counters are process-local and reset when the engine restarts:
-
-- `commands_received`, `commands_succeeded`, `commands_failed`, `commands_failed_permanent`, and `commands_failed_transient` count consumer delivery attempts.
-- `invalid_payloads` counts malformed JSON deliveries; these are also permanent failures.
-- `dlq_replayed` counts messages whose confirmed replay publish and DLQ acknowledgement completed.
-- `error_rate` is `commands_failed / commands_received`, or `0` before any commands are received.
-- `processing_latency` contains `count`, `total_ms`, `average_ms`, and `max_ms`; latency values are milliseconds for completed delivery attempts, including failed attempts.
-
-Transient retries are counted as separate attempts. The top-level `failsafe` object reports `writer_paused` and per-domain circuit-breaker state (`intake`, `relay`, `consumer`). Metrics contain no command payloads, tokens, or other secrets.
-
-Set `RELAY_PHASE_METRICS=true` to emit process-local relay phase latency summaries every five seconds. The summaries cover outbox fetches, publish calls, publisher-confirmation waits, batched outbox status updates, and polling sleeps. Each status-update sample represents one batch. Each phase retains only the latest 4,096 samples and reports count, average, p50, p95, p99, and maximum latency in milliseconds. The flag defaults to `false` and does not log command payloads.
-
-## Verification
+Check its outcome using the returned command ID:
 
 ```bash
-make test
+curl http://127.0.0.1:8080/commands/<command_id> \
+  -H "Authorization: Bearer $API_TOKEN"
+```
+
+A command can be `pending`, `processing`, `succeeded`, or `failed_permanent`. An accepted command is not necessarily already posted; poll its status to obtain the durable outcome.
+
+DLQ replay is an administrative action. It requires `{"confirm":true}`, supports a bounded limit, and remains at-least-once. Commands must retain their idempotency keys.
+
+## Run locally
+
+### Prerequisites
+
+- Rust toolchain (Rust 1.80 or newer)
+- Docker Engine and Docker Compose
+- PostgreSQL and RabbitMQ are provided by the Compose environment
+
+### Start dependencies and engine
+
+```bash
+git clone https://github.com/arksocial/ledger-core.git
+cd ledger-core
+
+cp .env.example .env
+make up
+make run
+```
+
+To enable the HTTP API, set a non-empty `API_TOKEN` in `.env` before running the engine. Keep the API bound to loopback for the local setup.
+
+Stop the local dependencies:
+
+```bash
+make down
+```
+
+**Warning:** `make down` runs `docker compose down -v` and removes Compose-managed volumes, including local database data. Do not use it when you need to preserve your local ledger.
+
+### Configuration
+
+The complete set of example variables and defaults is maintained in [`.env.example`](.env.example). Important settings:
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string |
+| `AMQP_URL` | RabbitMQ connection string |
+| `API_ADDR` | Loopback HTTP bind address (default `127.0.0.1:8080`) |
+| `API_TOKEN` | Enables and authenticates the HTTP API when non-empty |
+| `AMQP_PREFETCH` | Consumer prefetch; default `1` preserves strict sequential processing |
+| `WRITER_LEASE_MS` | Writer lease duration (default `30000`) |
+| `WRITER_HEARTBEAT_MS` | Writer heartbeat interval (default `10000`, must be shorter than lease) |
+| `MAX_RETRIES` | Maximum transient retry attempts |
+| `RETRY_BACKOFF_MS` | Base retry backoff |
+| `RECONCILIATION_ENABLED` | Enables periodic reconciliation |
+| `RECONCILIATION_INTERVAL_MS` | Reconciliation interval |
+
+When `AMQP_PREFETCH` is greater than one, the consumer may batch consecutive regular `post_transaction` deliveries into one outer PostgreSQL transaction. Each command still has its own savepoint, receipt, idempotency check, and ordered result. This does not turn the engine into a multi-writer design.
+
+## Development and verification
+
+Format, compile, lint, and run the Rust test suite:
+
+```bash
+cargo fmt --all -- --check
+cargo check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Or use the Makefile targets:
+
+```bash
+make check
 make clippy
+make test
 ```
 
-CI also supports manual dispatch through **GitHub Actions → CI → Run workflow**, using the same Rust and full-e2e jobs, including REST API E2E coverage.
-
-With PostgreSQL, RabbitMQ, and the ledger engine running, execute the FX end-to-end test:
-
-```bash
-cargo run --bin fx_e2e_test
-```
-
-It publishes account setup, `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
-
-With PostgreSQL, RabbitMQ, and the ledger engine running with `API_TOKEN` set, execute the REST API end-to-end test:
+The repository also includes dedicated end-to-end binaries for FX, FX revaluation legacy migration, reversals, balance semantics, observability/DLQ, trial balance, failsafe, outbox relay, idempotency, atomic journal behavior, consumer batching, writer fencing, and related recovery paths. Run the relevant binary with `cargo run --bin <binary_name>` after starting its required local dependencies. The REST API E2E test is:
 
 ```bash
 python3 scripts/rest_api_e2e.py
 ```
 
-It uses the loopback API by default (`REST_API_URL` can override it) and verifies authentication, health, batch command intake, command receipts, account reads, transaction reads, and validation errors over HTTP.
+A local backup/restore recovery drill is available through `make recovery-drill`. Read [the recovery runbook](docs/recovery-runbook.md) before running it; it creates a separate local restore database and deliberately retains it for inspection.
 
-With PostgreSQL running, execute the legacy FX migration regression:
+Documentation-only changes do not require application tests. Do not interpret a successful compile or benchmark as proof of ledger correctness. For accounting, concurrency, or recovery changes, run the relevant integration tests against the supported PostgreSQL and RabbitMQ environment.
 
-```bash
-cargo run --bin fx_revaluation_legacy_e2e_test
-```
+## Repository guide
 
-It applies migrations before 0015, backfills a receipt-provenanced correction, rejects exact-shaped forged, replayed, and oversized rows, keeps an old unverified registry row out of the derived basis, records unprovenanced rows for review, and verifies the next derived-basis delta.
+- [`AGENTS.md`](AGENTS.md) — engineering constraints and agent workflow.
+- [`PROJECT_NOTES.md`](PROJECT_NOTES.md) — detailed implemented behavior and invariants.
+- [`docs/recovery-runbook.md`](docs/recovery-runbook.md) — local recovery drill and operational recovery notes.
+- [`docs/phase-4-scalability-design.md`](docs/phase-4-scalability-design.md) — proposed scalability direction and its approval gates; this is a design document, not a description of the current deployed architecture.
+- [`migrations/`](migrations) — versioned PostgreSQL schema and invariant migrations.
+- [`src/`](src) — engine, API, database, queue, outbox, reconciliation, and reporting implementation.
+- [`scripts/`](scripts) — local E2E, verification, and recovery utilities.
 
-With PostgreSQL running, execute the reversal integration test:
+## Current architecture boundary
 
-```bash
-cargo run --bin reversal_e2e_test
-```
+The implemented engine uses one globally elected writer and one PostgreSQL ledger database. The Phase 4 scalability document explores a currency-sharded design, but that design is not the current execution model. Do not infer that cross-shard atomicity, online resharding, or multi-writer ledger execution is implemented.
 
-It verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
-
-With PostgreSQL running, execute the balance semantics integration test:
-
-```bash
-cargo run --bin balance_e2e_test
-```
-
-It verifies holds, available-balance enforcement, idempotent release, frozen/closed account rules, and batch enforcement.
-
-With RabbitMQ running, execute the observability integration test:
-
-```bash
-cargo run --bin observability_e2e_test
-```
-
-It verifies queue metrics, confirmed DLQ replay, operational replay counters, and DLQ preservation after an unroutable replay using temporary queues.
-
-With PostgreSQL running, execute the trial-balance integration test:
-
-```bash
-cargo run --bin trial_balance_e2e_test
-```
-
-It verifies currency filtering, debit/credit totals, held and available balances, entry reconciliation, deliberate balance-drift detection, report indexes, and repeatable-read consistency.
-
-With PostgreSQL running, execute the failsafe integration test:
-
-```bash
-cargo run --bin failsafe_e2e_test
-```
-
-It verifies outbox deduplication, receipt replay, permanent-failure receipts, retry persistence, and reconciliation pause/resume.
-
-With PostgreSQL and RabbitMQ running, execute the outbox relay integration test:
-
-```bash
-cargo run --bin outbox_relay_e2e_test
-```
-
-It verifies confirmed-publish crash recovery before a batched status flush, batched `sent_at` updates, duplicate publication, and idempotent ledger execution.
-
-With PostgreSQL running, execute the idempotency integration test:
-
-```bash
-cargo run --bin idempotency_e2e_test
-```
-
-It verifies account-configuration conflicts, payload binding for regular and batch transactions, holds, FX, revaluation, and reversal replay behavior.
-
-With PostgreSQL running, execute the atomic-journal integration test:
-
-```bash
-cargo run --bin atomic_journal_e2e_test
-```
-
-It verifies final-net validation for repeated accounts in single and batch posting, ordered snapshots, invalid-final rollback, sequential batch state, frozen-entry checks, version increments, and batch overflow isolation.
-
-With PostgreSQL running, execute the consumer batch integration test:
-
-```bash
-cargo run --bin consumer_batch_e2e_test
-```
-
-It verifies ordered batch execution, per-command permanent-failure isolation, shared batch transaction receipts, replay and idempotency-key misuse, transient rollback, expired-writer fencing, account-version increments, and the regular-post batch scope guard.
-
-With PostgreSQL running and no other active writer, execute the writer-fencing integration test:
-
-```bash
-cargo run --bin writer_fencing_e2e_test
-```
-
-It verifies initial election, contender rejection, expired-owner fencing, stale-writer rejection, monotonically increasing tokens, release/reacquisition, and simultaneous startup with exactly one leader.
-
-The local recovery drill is available through `make recovery-drill`; see [the recovery runbook](docs/recovery-runbook.md). It requires explicit confirmation and loopback-only database URLs.
-
-With PostgreSQL running, execute the bounded trial-balance scale benchmark:
-
-```bash
-TRIAL_BALANCE_SCALE_COUNT=1000 cargo run --bin bench_trial_balance
-```
-
-The benchmark defaults to 1,000 transactions and caps automatic runs at 100,000. Larger production-scale tests require a separately approved environment. Run `cargo check --all-targets`, `cargo test --all-targets`, and `cargo clippy --all-targets` locally for verification.
+The project is evolving. Treat the code, migrations, tests, and current operational documentation as the source of truth for behavior; treat design documents as proposals until their approval gates and implementation work are complete.

@@ -508,14 +508,15 @@ fn ensure_idempotency_hash(
     payload_hash: Uuid,
     idempotency_key: &str,
 ) -> Result<(), LedgerError> {
-    if let Some(existing_hash) = existing_hash {
-        if existing_hash != payload_hash {
-            return Err(LedgerError::Validation(format!(
-                "idempotency key {idempotency_key} is already associated with a different payload"
-            )));
-        }
+    match existing_hash {
+        Some(existing_hash) if existing_hash == payload_hash => Ok(()),
+        Some(_) => Err(LedgerError::Validation(format!(
+            "idempotency key {idempotency_key} is already associated with a different payload"
+        ))),
+        None => Err(LedgerError::Validation(format!(
+            "idempotency key {idempotency_key} has no payload hash and requires manual review"
+        ))),
     }
-    Ok(())
 }
 
 impl LedgerRepository {

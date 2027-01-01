@@ -230,6 +230,8 @@ make test
 make clippy
 ```
 
+CI also supports manual dispatch through **GitHub Actions → CI → Run workflow**, using the same Rust and full-e2e jobs, including REST API E2E coverage.
+
 With PostgreSQL, RabbitMQ, and the ledger engine running, execute the FX end-to-end test:
 
 ```bash

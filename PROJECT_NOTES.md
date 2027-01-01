@@ -180,6 +180,7 @@ Important variables:
 
 ## Benchmarks
 
+- `.github/workflows/benchmark.yml` — opt-in manual full-pipeline benchmark; set repository variable `BENCHMARK_ENABLED=true` to enable its job.
 - `bench_loans` — measures sequential versus batched loan-repayment processing and runs audit checks.
 - `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
 - `bench_e2e_rmq` — publishes account setup, seed data, and mixed commands to RabbitMQ for end-to-end testing with a running engine.

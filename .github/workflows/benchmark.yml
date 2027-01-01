@@ -28,6 +28,7 @@ concurrency:
 
 jobs:
   benchmark:
+    if: ${{ vars.BENCHMARK_ENABLED == 'true' }}
     name: 20k/10k pipeline benchmark
     runs-on: ubuntu-latest
     timeout-minutes: 60

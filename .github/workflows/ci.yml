@@ -96,11 +96,15 @@ jobs:
           cargo run --quiet --bin outbox_relay_e2e_test
       - name: Build ledger engine
         run: cargo build --bin ledger-core
-      - name: Run full pipeline FX test
+      - name: Run engine-backed e2e tests
         env:
+          API_ADDR: 127.0.0.1:8080
+          REST_API_URL: http://127.0.0.1:8080
           RECONCILIATION_ENABLED: "false"
         run: |
           set -euo pipefail
+          token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+          export API_TOKEN="$token"
           ./target/debug/ledger-core > /tmp/ledger-core.log 2>&1 &
           engine_pid=$!
           cleanup() {
@@ -115,7 +119,8 @@ jobs:
               cat /tmp/ledger-core.log
               exit 1
             fi
-            if grep -q 'single-writer consumer started' /tmp/ledger-core.log &&
+            if grep -q 'API server started' /tmp/ledger-core.log &&
+               grep -q 'single-writer consumer started' /tmp/ledger-core.log &&
                grep -q 'outbox relay connected' /tmp/ledger-core.log; then
               ready=true
               break
@@ -127,3 +132,4 @@ jobs:
             exit 1
           fi
           cargo run --quiet --bin fx_e2e_test
+          python3 scripts/rest_api_e2e.py

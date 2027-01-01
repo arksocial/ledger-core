@@ -185,6 +185,7 @@ Important variables:
 - `bench_20k_mix` — runs a mixed workload containing valid, expired, overdraft, and unbalanced commands, then checks ledger invariants.
 - `bench_e2e_rmq` — publishes account setup, seed data, and mixed commands to RabbitMQ for end-to-end testing with a running engine.
 - `fx_e2e_test` — publishes `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
+- `scripts/rest_api_e2e.py` — exercises the running engine’s REST API over HTTP, including authentication, health, batch and single-command intake, receipts, account/transaction reads, and validation errors.
 - `fx_revaluation_legacy_e2e_test` — verifies pre-0015 receipt-provenanced backfill, forged/replayed/oversized row exclusion, old unverified registry-row exclusion, review records, and post-backfill basis derivation.
 - `reversal_e2e_test` — verifies regular and FX reversals, balance restoration, and duplicate-reversal protection.
 - `observability_e2e_test` — verifies queue metrics, confirmed DLQ replay, operational replay counters, and preservation after unroutable replay using temporary RabbitMQ queues.

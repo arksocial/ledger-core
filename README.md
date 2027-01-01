@@ -238,6 +238,14 @@ cargo run --bin fx_e2e_test
 
 It publishes account setup, `set_fx_rate`, `post_fx_transaction`, and `revalue_fx_transaction` through RabbitMQ, then verifies balances and idempotent replay.
 
+With PostgreSQL, RabbitMQ, and the ledger engine running with `API_TOKEN` set, execute the REST API end-to-end test:
+
+```bash
+python3 scripts/rest_api_e2e.py
+```
+
+It uses the loopback API by default (`REST_API_URL` can override it) and verifies authentication, health, batch command intake, command receipts, account reads, transaction reads, and validation errors over HTTP.
+
 With PostgreSQL running, execute the legacy FX migration regression:
 
 ```bash

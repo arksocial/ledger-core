@@ -1750,12 +1750,12 @@ impl LedgerRepository {
         let base = cmd.base_currency.to_ascii_uppercase();
         let quote = cmd.quote_currency.to_ascii_uppercase();
         let id = Uuid::now_v7();
-        let row = sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO fx_rates (id, base_currency, quote_currency, rate, source, effective_at)
             VALUES ($1, $2, $3, CAST($4 AS NUMERIC), $5, COALESCE($6, NOW()))
             ON CONFLICT (base_currency, quote_currency, effective_at)
-            DO UPDATE SET rate = EXCLUDED.rate, source = EXCLUDED.source
+            DO NOTHING
             RETURNING id
             "#,
         )
@@ -1765,8 +1765,34 @@ impl LedgerRepository {
         .bind(&cmd.rate)
         .bind(&cmd.source)
         .bind(cmd.effective_at)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
+        if let Some(row) = inserted {
+            return Ok(row.get("id"));
+        }
+        let row = sqlx::query(
+            r#"
+            SELECT id
+            FROM fx_rates
+            WHERE base_currency = $1
+              AND quote_currency = $2
+              AND effective_at = COALESCE($3, NOW())
+              AND rate = CAST($4 AS NUMERIC)
+              AND source = $5
+            "#,
+        )
+        .bind(&base)
+        .bind(&quote)
+        .bind(cmd.effective_at)
+        .bind(&cmd.rate)
+        .bind(&cmd.source)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| {
+            LedgerError::Validation(
+                "FX rate observation already exists with a different payload".into(),
+            )
+        })?;
         Ok(row.get("id"))
     }
 

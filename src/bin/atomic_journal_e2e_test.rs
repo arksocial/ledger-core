@@ -367,6 +367,50 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(balance(&pool, &safe_target).await? == 60);
     println!("batch_overflow_isolation=ok");
 
+    let identity_account = format!("atomic:identity:{short_id}");
+    let identity_counterparty = format!("atomic:identity:counterparty:{short_id}");
+    for code in [&identity_account, &identity_counterparty] {
+        repo.create_account(&CreateAccountCmd {
+            code: code.clone(),
+            currency: "USD".into(),
+            allow_negative: true,
+        })
+        .await?;
+    }
+    let renamed_identity = format!("{identity_account}:renamed");
+    sqlx::query("UPDATE accounts SET code = $1 WHERE code = $2")
+        .bind(&renamed_identity)
+        .bind(&identity_account)
+        .execute(&pool)
+        .await?;
+    repo.post_transaction(&transaction(
+        format!("atomic:identity:journal:{short_id}"),
+        vec![
+            entry(renamed_identity.clone(), 100),
+            entry(identity_counterparty.clone(), -100),
+        ],
+    ))
+    .await?;
+    let currency_update = sqlx::query("UPDATE accounts SET currency = 'EUR' WHERE code = $1")
+        .bind(&renamed_identity)
+        .execute(&pool)
+        .await;
+    anyhow::ensure!(
+        currency_update.is_err(),
+        "account currency identity update after entries must be rejected"
+    );
+    let code_update = sqlx::query("UPDATE accounts SET code = $1 WHERE code = $2")
+        .bind(format!("{renamed_identity}:again"))
+        .bind(&renamed_identity)
+        .execute(&pool)
+        .await;
+    anyhow::ensure!(
+        code_update.is_err(),
+        "account code identity update after entries must be rejected"
+    );
+    anyhow::ensure!(balance(&pool, &renamed_identity).await? == 100);
+    println!("account_identity_guard=ok");
+
     anyhow::ensure!(
         failures.is_empty(),
         "final-net regression checks failed: {}",

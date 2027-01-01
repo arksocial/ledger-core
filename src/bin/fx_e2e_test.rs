@@ -200,6 +200,36 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(balance(&pool, &to).await? == 16_100_000);
     anyhow::ensure!(balance(&pool, &pnl).await? == 100_000);
 
+    let rate_repo = LedgerRepository::new_unfenced(pool.clone());
+    let rate_observation = SetFxRateCmd {
+        base_currency: "USD".into(),
+        quote_currency: "IDR".into(),
+        rate: "16200.00".into(),
+        source: rate_source.clone(),
+        effective_at: Some(chrono::Utc::now()),
+    };
+    let first_rate_id = rate_repo.set_fx_rate(&rate_observation).await?;
+    let replay_rate_id = rate_repo.set_fx_rate(&rate_observation).await?;
+    anyhow::ensure!(
+        first_rate_id == replay_rate_id,
+        "identical FX rate observation should replay"
+    );
+    let mut conflicting_rate = rate_observation.clone();
+    conflicting_rate.rate = "16300.00".into();
+    rate_repo
+        .set_fx_rate(&conflicting_rate)
+        .await
+        .expect_err("conflicting FX rate observation must be rejected");
+    let direct_update = sqlx::query("UPDATE fx_rates SET rate = '16300.00' WHERE id = $1")
+        .bind(first_rate_id)
+        .execute(&pool)
+        .await;
+    anyhow::ensure!(
+        direct_update.is_err(),
+        "direct FX rate update must be rejected"
+    );
+    println!("fx_rate_append_only=ok");
+
     println!("fx_transaction={original_id}");
     println!("revaluation={correction_id}");
     println!("to_balance=16100000");

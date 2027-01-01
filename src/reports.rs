@@ -32,6 +32,7 @@ pub struct TrialBalanceTotals {
     pub net: i64,
     pub entry_count: i64,
     pub currency_mismatches: i64,
+    pub hold_mismatches: i64,
     pub balanced: bool,
 }
 
@@ -104,6 +105,24 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
     .bind(&currency)
     .fetch_one(&mut *tx)
     .await?;
+    let hold_mismatch_row = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS hold_mismatches
+        FROM accounts a
+        WHERE a.currency::text = $1
+          AND a.held_balance <> COALESCE(
+              (
+                  SELECT SUM(f.amount)
+                  FROM fund_holds f
+                  WHERE f.account_id = a.id AND f.status = 'held'
+              ),
+              0
+          )
+        "#,
+    )
+    .bind(&currency)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     let mut accounts = Vec::with_capacity(account_rows.len());
@@ -130,9 +149,12 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
     let credits: i64 = total_row.get("credits");
     let net: i64 = total_row.get("net");
     let currency_mismatches: i64 = mismatch_row.get("currency_mismatches");
+    let hold_mismatches: i64 = hold_mismatch_row.get("hold_mismatches");
     let balanced = debits == credits && net == 0;
-    let reconciled =
-        balanced && currency_mismatches == 0 && accounts.iter().all(|account| account.reconciled);
+    let reconciled = balanced
+        && currency_mismatches == 0
+        && hold_mismatches == 0
+        && accounts.iter().all(|account| account.reconciled);
 
     Ok(TrialBalanceReport {
         currency,
@@ -143,6 +165,7 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
             net,
             entry_count: total_row.get("entry_count"),
             currency_mismatches,
+            hold_mismatches,
             balanced,
         },
         reconciled,

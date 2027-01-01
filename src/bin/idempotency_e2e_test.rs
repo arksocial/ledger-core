@@ -33,6 +33,59 @@ async fn transaction_count(pool: &PgPool, key: &str) -> anyhow::Result<i64> {
         .await?)
 }
 
+async fn insert_legacy_transaction(
+    pool: &PgPool,
+    transaction_id: Uuid,
+    key: &str,
+    account_a: &str,
+    account_b: &str,
+) -> anyhow::Result<()> {
+    let balance_a: i64 = sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
+        .bind(account_a)
+        .fetch_one(pool)
+        .await?;
+    let balance_b: i64 = sqlx::query_scalar("SELECT balance FROM accounts WHERE code = $1")
+        .bind(account_b)
+        .fetch_one(pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO transactions (id, idempotency_key, description) VALUES ($1, $2, 'legacy transaction')",
+    )
+    .bind(transaction_id)
+    .bind(key)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after)
+         SELECT $1, id, 'USD', 1, $3 FROM accounts WHERE code = $2",
+    )
+    .bind(transaction_id)
+    .bind(account_a)
+    .bind(balance_a + 1)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO entries (transaction_id, account_id, currency, amount, balance_after)
+         SELECT $1, id, 'USD', -1, $3 FROM accounts WHERE code = $2",
+    )
+    .bind(transaction_id)
+    .bind(account_b)
+    .bind(balance_b - 1)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE accounts SET balance = balance + 1, version = version + 1 WHERE code = $1")
+        .bind(account_a)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE accounts SET balance = balance - 1, version = version + 1 WHERE code = $1")
+        .bind(account_b)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
@@ -330,6 +383,28 @@ async fn main() -> anyhow::Result<()> {
         "concurrent duplicate holds must reserve funds once"
     );
     println!("concurrent_hold_replay=ok");
+
+    let legacy_id = Uuid::now_v7();
+    let legacy_key = format!("idem:legacy:{short_id}");
+    insert_legacy_transaction(&pool, legacy_id, &legacy_key, &a, &b).await?;
+    let legacy_command = transaction(
+        legacy_key.clone(),
+        vec![entry(a.clone(), 1), entry(b.clone(), -1)],
+    );
+    let legacy_replay = repo.post_transaction(&legacy_command).await;
+    anyhow::ensure!(
+        legacy_replay.is_err(),
+        "legacy row without payload hash must fail closed"
+    );
+    let mut conflicting_legacy = legacy_command.clone();
+    conflicting_legacy.entries[0].amount = 2;
+    conflicting_legacy.entries[1].amount = -2;
+    let conflicting_replay = repo.post_transaction(&conflicting_legacy).await;
+    anyhow::ensure!(
+        conflicting_replay.is_err(),
+        "legacy row with different payload must fail closed"
+    );
+    println!("legacy_idempotency_fail_closed=ok");
 
     Ok(())
 }

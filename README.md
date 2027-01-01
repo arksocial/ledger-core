@@ -1,6 +1,10 @@
 # ledger-core
 
-Minimalist double-entry ledger core engine using the **Single-Writer Principle**, **RabbitMQ**, **PostgreSQL**, and **Rust**.
+## Summary
+
+A minimalist double-entry ledger engine built with **Rust**, **PostgreSQL**, and **RabbitMQ**. It provides atomic, idempotent ledger mutations through a durable command pipeline, with immutable journal history, database-backed writer fencing, and explicit FX valuation and reversal handling.
+
+The repository includes PostgreSQL and RabbitMQ integration tests, REST API end-to-end coverage, and an optional full-pipeline benchmark.
 
 ## Architecture
 

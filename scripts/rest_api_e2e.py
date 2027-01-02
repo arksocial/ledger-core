@@ -131,3 +131,90 @@ for code, expected in ((account_codes[0], -100), (account_codes[1], 100)):
     ensure(status == 200, f"balance read failed: {status} {account}")
     ensure(account.get("balance") == expected, f"wrong balance: {account}")
 print("rest_api_command_transaction_reads=ok")
+
+status, stored = request("GET", f"/transactions/{transaction_id}")
+ensure(status == 200, f"transaction entries read failed: {status} {stored}")
+entries = stored.get("entries", [])
+ensure(len(entries) == 2, f"expected two journal entries: {entries}")
+ensure(
+    {entry["account_code"] for entry in entries} == set(account_codes),
+    f"wrong journal accounts: {entries}",
+)
+print("rest_api_transaction_entries=ok")
+
+second_transaction = {
+    "type": "post_transaction",
+    "idempotency_key": f"rest:e2e:tx2:{RUN}",
+    "currency": "USD",
+    "description": "REST API E2E second transaction",
+    "metadata": {},
+    "entries": [
+        {"account_code": account_codes[0], "amount": -25},
+        {"account_code": account_codes[1], "amount": 25},
+    ],
+}
+status, body = request("POST", "/commands", second_transaction)
+ensure(status == 202, f"second transaction intake failed: {status} {body}")
+second_receipt = wait_for_command(body["command_id"])
+second_transaction_id = second_receipt.get("result", {}).get("posted", {}).get("transaction_id")
+ensure(second_transaction_id, f"missing second transaction: {second_receipt}")
+
+status, page = request("GET", f"/accounts/{account_codes[0]}/entries?limit=1")
+ensure(status == 200, f"account entries read failed: {status} {page}")
+first_page = page.get("entries", [])
+ensure(len(first_page) == 1, f"expected one entry on first page: {page}")
+next_before = page.get("next_before")
+ensure(next_before is not None, f"expected a next page: {page}")
+status, page = request(
+    "GET", f"/accounts/{account_codes[0]}/entries?limit=1&before={next_before}"
+)
+ensure(status == 200, f"second account entries page failed: {status} {page}")
+second_page = page.get("entries", [])
+ensure(len(second_page) == 1, f"expected one entry on second page: {page}")
+ensure(page.get("next_before") is None, f"unexpected third page: {page}")
+ensure(
+    first_page[0]["id"] != second_page[0]["id"],
+    f"pagination repeated an entry: {first_page} {second_page}",
+)
+ensure(
+    {first_page[0]["transaction_id"], second_page[0]["transaction_id"]}
+    == {transaction_id, second_transaction_id},
+    f"wrong transaction IDs in account history: {first_page} {second_page}",
+)
+print("rest_api_entry_pagination=ok")
+
+hold_command = {
+    "type": "hold_funds",
+    "idempotency_key": f"rest:e2e:hold:{RUN}",
+    "account_code": account_codes[1],
+    "amount": 40,
+}
+status, body = request("POST", "/commands", hold_command)
+ensure(status == 202, f"hold intake failed: {status} {body}")
+hold_receipt = wait_for_command(body["command_id"])
+hold_id = hold_receipt.get("result", {}).get("id")
+ensure(hold_id, f"missing hold ID: {hold_receipt}")
+status, hold_body = request("GET", f"/holds/{hold_id}")
+ensure(status == 200, f"hold read failed: {status} {hold_body}")
+ensure(hold_body.get("status") == "held", f"wrong hold status: {hold_body}")
+ensure(hold_body.get("amount") == 40, f"wrong hold amount: {hold_body}")
+ensure(
+    hold_body.get("account_code") == account_codes[1],
+    f"wrong hold account: {hold_body}",
+)
+status, account = request("GET", f"/accounts/{account_codes[1]}")
+ensure(status == 200, f"account holds read failed: {status} {account}")
+ensure(
+    any(hold.get("id") == hold_id for hold in account.get("holds", [])),
+    f"account payload missing hold: {account}",
+)
+
+release_command = {"type": "release_hold", "hold_id": hold_id}
+status, body = request("POST", "/commands", release_command)
+ensure(status == 202, f"hold release intake failed: {status} {body}")
+wait_for_command(body["command_id"])
+status, hold_body = request("GET", f"/holds/{hold_id}")
+ensure(status == 200, f"released hold read failed: {status} {hold_body}")
+ensure(hold_body.get("status") == "released", f"hold was not released: {hold_body}")
+ensure(hold_body.get("released_at") is not None, f"missing release time: {hold_body}")
+print("rest_api_holds=ok")

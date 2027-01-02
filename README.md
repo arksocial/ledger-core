@@ -222,7 +222,9 @@ Authorization: Bearer <API_TOKEN>
 | `GET` | `/reports/trial-balance?currency=USD` | Read-only currency reconciliation report |
 | `POST` | `/dlq/replay` | Confirmed, bounded DLQ replay |
 | `GET` | `/accounts/{code}` | Account balance, holds, availability, and status |
-| `GET` | `/transactions/{id}` | Transaction and journal details |
+| `GET` | `/accounts/{code}/entries?limit=50&before=<entry_id>` | Keyset-paginated account journal history |
+| `GET` | `/holds/{hold_id}` | Hold details and lifecycle state |
+| `GET` | `/transactions/{id}` | Transaction header and journal entries |
 | `GET` | `/fx-rates?base=USD&quote=IDR` | FX rate lookup |
 
 Enqueue a command:

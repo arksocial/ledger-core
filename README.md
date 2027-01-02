@@ -349,6 +349,7 @@ Documentation-only changes do not require application tests. Do not interpret a 
 - [`docs/recovery-runbook.md`](docs/recovery-runbook.md) — local recovery drill and operational recovery notes.
 - [`docs/phase-4-scalability-design.md`](docs/phase-4-scalability-design.md) — proposed scalability direction and its approval gates; this is a design document, not a description of the current deployed architecture.
 - [`docs/asset-journal-migration.md`](docs/asset-journal-migration.md) — proposed asset identity, generalized journal, compatibility, and expand/contract migration plan; not implemented schema or behavior.
+- [`docs/ledger-book-isolation.md`](docs/ledger-book-isolation.md) — proposed ledger/book scope, scoped identity, idempotency, backfill, and compatibility design; not implemented authorization or schema.
 - [`migrations/`](migrations) — versioned PostgreSQL schema and invariant migrations.
 - [`src/`](src) — engine, API, database, queue, outbox, reconciliation, and reporting implementation.
 - [`scripts/`](scripts) — local E2E, verification, and recovery utilities.

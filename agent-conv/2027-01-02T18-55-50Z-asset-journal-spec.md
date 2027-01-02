@@ -30,3 +30,9 @@
 ## Final response
 
 Added a detailed, explicitly proposed asset and generalized-journal migration specification with compatibility adapters, immutable-history-safe side mappings, expand/verify/contract and rollback gates, and a verification matrix. Updated the architecture document and repository guide, and recorded PR #58's completed hosted verification and merge. No schema or runtime behavior was changed in this subtask; policy-sensitive implementation remains blocked pending the documented accounting decisions. Delivery is through `vibe/asset-journal-spec-6ba228`; no direct `main` push or merge has been performed for this specification.
+
+## Post-delivery update
+
+- [PR #59](https://github.com/arksocial/ledger-core/pull/59) was reviewed and merged at `2027-01-02T18:56:42Z` as merge commit `79e2b0b6f6ead49a80103b36e55cbe23a531c5a7`.
+- The documentation-only PR had no hosted checks because the current CI path filters do not include these documentation paths. Local diff and Markdown-link checks passed before merge.
+- Final delivered result: the asset/journal migration specification is merged into `main`; no direct push to `main` was performed.

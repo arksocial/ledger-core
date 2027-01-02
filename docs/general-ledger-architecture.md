@@ -2,7 +2,7 @@
 
 **Status:** Proposal for review. This document does not implement the target model.
 
-The detailed asset and generalized-journal expansion plan is in [asset-journal-migration.md](asset-journal-migration.md). Companion designs are [ledger-book-isolation.md](ledger-book-isolation.md) and [time-policy-provenance.md](time-policy-provenance.md).
+The detailed asset and generalized-journal expansion plan is in [asset-journal-migration.md](asset-journal-migration.md). Companion designs are [ledger-book-isolation.md](ledger-book-isolation.md), [time-policy-provenance.md](time-policy-provenance.md), and [operations-rbac-audit.md](operations-rbac-audit.md).
 
 ## 1. Purpose
 

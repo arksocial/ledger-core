@@ -30,3 +30,9 @@
 ## Final response
 
 Added a detailed proposed time, accounting-policy, and structured-provenance design with explicit temporal semantics, immutable policy versions, approval/provenance records, compatibility migration, and verification gates. Updated documentation links and recorded PR #60's completed merge. No schema, command, period-closing, approval, or runtime behavior was changed in this subtask. Delivery is through `vibe/time-policy-design-6ba228`; no direct `main` push or merge has been performed for this design.
+
+## Post-delivery update
+
+- [PR #61](https://github.com/arksocial/ledger-core/pull/61) was reviewed and merged at `2027-01-02T18:59:11Z` as merge commit `f12e1f4eae24bdb317b915496feb19d748784c95`.
+- The documentation-only PR had no hosted checks because the current CI path filters do not include these documentation paths. Local diff and Markdown-link checks passed before merge.
+- Final delivered result: the time, policy, and provenance design is merged into `main`; no direct push to `main` was performed.

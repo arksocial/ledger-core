@@ -129,7 +129,7 @@ No temporal, period-closing, policy, or approval behavior is claimed implemented
 
 ## 8. Open policy decisions
 
-The following remain explicit blockers for the corresponding implementation:
+The consolidated [accounting policy decision checklist](accounting-policy-decisions.md) records the required owners, evidence, and activation gates. The following remain explicit blockers for the corresponding implementation:
 
 1. Reversal and partial-adjustment treatment for frozen and closed accounts, including approval and provenance requirements.
 2. FX conversion validation, rounding/tolerance, valuation treatment, and server-controlled clearing-account ownership.

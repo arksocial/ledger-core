@@ -721,79 +721,107 @@ async fn route(
             }
             Ok((404, serde_json::json!({ "error": "command not found" })))
         }
-        ("GET", path) if path.starts_with("/accounts/") && path.ends_with("/entries") => {
-            let Some(code) =
-                path.get("/accounts/".len()..path.len().saturating_sub("/entries".len()))
-            else {
+        ("GET", path) if account_path_code(path, "/balance").is_some() => {
+            let Some(code) = account_path_code(path, "/balance") else {
                 return Ok((400, serde_json::json!({ "error": "invalid account code" })));
             };
             if code.is_empty() {
                 return Ok((400, serde_json::json!({ "error": "invalid account code" })));
             }
-            let limit = match query_param(query, "limit") {
-                Some(value) => match value.parse::<usize>() {
-                    Ok(limit) if (1..=100).contains(&limit) => limit,
-                    _ => {
-                        return Ok((
-                            400,
-                            serde_json::json!({ "error": "limit must be between 1 and 100" }),
-                        ));
-                    }
-                },
-                None => 50,
+            let as_of = match parse_as_of(query) {
+                Ok(as_of) => as_of,
+                Err(message) => {
+                    return Ok((400, serde_json::json!({ "error": message })));
+                }
             };
-            let before = match query_param(query, "before") {
-                Some(value) => match value.parse::<i64>() {
-                    Ok(before) if before > 0 => Some(before),
-                    _ => {
-                        return Ok((
-                            400,
-                            serde_json::json!({ "error": "before must be a positive entry ID" }),
-                        ));
-                    }
-                },
-                None => None,
-            };
-            let account_exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE code = $1)")
-                    .bind(code)
-                    .fetch_one(repo.pool())
-                    .await?;
-            if !account_exists {
-                return Ok((404, serde_json::json!({ "error": "account not found" })));
-            }
-            let rows = sqlx::query(
-                r#"
-                SELECT e.id, e.transaction_id, a.code AS account_code, e.currency,
-                       e.amount, e.balance_after, e.created_at
-                FROM entries e
-                JOIN accounts a ON a.id = e.account_id
-                WHERE a.code = $1
-                  AND ($2::bigint IS NULL OR e.id < $2)
-                ORDER BY e.id DESC
-                LIMIT $3
-                "#,
+            let report = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reports::account_balance(repo.pool(), code, as_of),
             )
-            .bind(code)
-            .bind(before)
-            .bind((limit + 1) as i64)
-            .fetch_all(repo.pool())
-            .await?;
-            let has_more = rows.len() > limit;
-            let rows: Vec<sqlx::postgres::PgRow> = rows.into_iter().take(limit).collect();
-            let next_before = if has_more {
-                rows.last().map(|row| {
-                    let id: i64 = row.get("id");
-                    id
-                })
-            } else {
-                None
+            .await
+            {
+                Ok(report) => report?,
+                Err(_) => {
+                    return Ok((
+                        408,
+                        serde_json::json!({ "error": "account balance report timeout" }),
+                    ));
+                }
             };
-            let entries: Vec<serde_json::Value> = rows.iter().map(entry_json).collect();
-            Ok((
-                200,
-                serde_json::json!({ "entries": entries, "next_before": next_before }),
-            ))
+            match report {
+                Some(report) => Ok((200, serde_json::to_value(report)?)),
+                None => Ok((404, serde_json::json!({ "error": "account not found" }))),
+            }
+        }
+        ("GET", path) if account_path_code(path, "/statement").is_some() => {
+            let Some(code) = account_path_code(path, "/statement") else {
+                return Ok((400, serde_json::json!({ "error": "invalid account code" })));
+            };
+            if code.is_empty() {
+                return Ok((400, serde_json::json!({ "error": "invalid account code" })));
+            }
+            let as_of = match parse_as_of(query) {
+                Ok(as_of) => as_of,
+                Err(message) => {
+                    return Ok((400, serde_json::json!({ "error": message })));
+                }
+            };
+            let (limit, before) = match parse_pagination(query) {
+                Ok(pagination) => pagination,
+                Err(message) => {
+                    return Ok((400, serde_json::json!({ "error": message })));
+                }
+            };
+            let report = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reports::account_statement(repo.pool(), code, as_of, limit, before),
+            )
+            .await
+            {
+                Ok(report) => report?,
+                Err(_) => {
+                    return Ok((
+                        408,
+                        serde_json::json!({ "error": "account statement timeout" }),
+                    ));
+                }
+            };
+            match report {
+                Some(report) => Ok((200, serde_json::to_value(report)?)),
+                None => Ok((404, serde_json::json!({ "error": "account not found" }))),
+            }
+        }
+        ("GET", path) if account_path_code(path, "/entries").is_some() => {
+            let Some(code) = account_path_code(path, "/entries") else {
+                return Ok((400, serde_json::json!({ "error": "invalid account code" })));
+            };
+            if code.is_empty() {
+                return Ok((400, serde_json::json!({ "error": "invalid account code" })));
+            }
+            let (limit, before) = match parse_pagination(query) {
+                Ok(pagination) => pagination,
+                Err(message) => {
+                    return Ok((400, serde_json::json!({ "error": message })));
+                }
+            };
+            let report = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reports::account_entries(repo.pool(), code, limit, before),
+            )
+            .await
+            {
+                Ok(report) => report?,
+                Err(_) => {
+                    return Ok((
+                        408,
+                        serde_json::json!({ "error": "account entries timeout" }),
+                    ));
+                }
+            };
+            match report {
+                Some(report) => Ok((200, serde_json::to_value(report)?)),
+                None => Ok((404, serde_json::json!({ "error": "account not found" }))),
+            }
         }
         ("GET", path) if path.starts_with("/holds/") => {
             let id = match Uuid::parse_str(&path["/holds/".len()..]) {
@@ -954,6 +982,60 @@ async fn route(
     }
 }
 
+fn account_path_code<'a>(path: &'a str, suffix: &str) -> Option<&'a str> {
+    path.strip_prefix("/accounts/")?.strip_suffix(suffix)
+}
+
+fn parse_pagination(query: &str) -> Result<(usize, Option<i64>), &'static str> {
+    let limit = match query_param(query, "limit") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(limit) if (1..=100).contains(&limit) => limit,
+            _ => return Err("limit must be between 1 and 100"),
+        },
+        None => 50,
+    };
+    let before = match query_param(query, "before") {
+        Some(value) => match value.parse::<i64>() {
+            Ok(before) if before > 0 => Some(before),
+            _ => return Err("before must be a positive entry ID"),
+        },
+        None => None,
+    };
+    Ok((limit, before))
+}
+
+fn parse_as_of(query: &str) -> Result<Option<DateTime<Utc>>, &'static str> {
+    let Some(value) = query_param(query, "as_of") else {
+        return Ok(None);
+    };
+    let decoded =
+        decode_query_component(value).map_err(|_| "as_of must be an RFC3339 timestamp")?;
+    DateTime::parse_from_rfc3339(&decoded)
+        .map(|value| Some(value.with_timezone(&Utc)))
+        .map_err(|_| "as_of must be an RFC3339 timestamp")
+}
+
+fn decode_query_component(value: &str) -> Result<String, ()> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).map_err(|_| ())?;
+            let byte = u8::from_str_radix(hex, 16).map_err(|_| ())?;
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| ())
+}
+
 fn entry_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
     let entry_id: i64 = row.get("id");
     let transaction_id: Uuid = row.get("transaction_id");
@@ -1063,6 +1145,31 @@ mod tests {
     use super::*;
     use crate::metrics::OperationalMetrics;
 
+    #[test]
+    fn as_of_parser_accepts_raw_and_encoded_rfc3339() {
+        let raw = parse_as_of("as_of=2027-01-01T00:00:00+00:00")
+            .unwrap()
+            .unwrap();
+        let encoded = parse_as_of("as_of=2027-01-01T00%3A00%3A00%2B00%3A00")
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw, encoded);
+        assert!(parse_as_of("as_of=not-a-time").is_err());
+        assert!(parse_as_of("as_of=2027-01-01T00%3A00%3A00%ZZ").is_err());
+    }
+
+    #[test]
+    fn pagination_parser_validates_limits_and_cursors() {
+        assert_eq!(parse_pagination("").unwrap(), (50, None));
+        assert_eq!(
+            parse_pagination("limit=1&before=42").unwrap(),
+            (1, Some(42))
+        );
+        assert!(parse_pagination("limit=0").is_err());
+        assert!(parse_pagination("limit=101").is_err());
+        assert!(parse_pagination("before=0").is_err());
+    }
+
     #[tokio::test]
     async fn invalid_api_inputs_return_bad_requests() -> anyhow::Result<()> {
         let pool = PgPoolOptions::new()
@@ -1095,6 +1202,31 @@ mod tests {
             &context,
         )
         .await?;
+        assert_eq!(status, 400);
+        let (status, _) = route(
+            "GET",
+            "/accounts/example/balance",
+            "as_of=not-a-time",
+            &[],
+            None,
+            &repo,
+            &context,
+        )
+        .await?;
+        assert_eq!(status, 400);
+        let (status, _) = route(
+            "GET",
+            "/accounts/example/statement",
+            "limit=0",
+            &[],
+            None,
+            &repo,
+            &context,
+        )
+        .await?;
+        assert_eq!(status, 400);
+        let (status, _) =
+            route("GET", "/accounts//entries", "", &[], None, &repo, &context).await?;
         assert_eq!(status, 400);
         Ok(())
     }

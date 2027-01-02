@@ -222,10 +222,20 @@ Authorization: Bearer <API_TOKEN>
 | `GET` | `/reports/trial-balance?currency=USD` | Read-only currency reconciliation report |
 | `POST` | `/dlq/replay` | Confirmed, bounded DLQ replay |
 | `GET` | `/accounts/{code}` | Account balance, holds, availability, and status |
+| `GET` | `/accounts/{code}/balance?as_of=<rfc3339>` | Journal-derived and stored account balance at an optional inclusive recording-time cutoff |
+| `GET` | `/accounts/{code}/statement?as_of=<rfc3339>&limit=50&before=<entry_id>` | Account read model and keyset-paginated statement entries |
 | `GET` | `/accounts/{code}/entries?limit=50&before=<entry_id>` | Keyset-paginated account journal history |
 | `GET` | `/holds/{hold_id}` | Hold details and lifecycle state |
 | `GET` | `/transactions/{id}` | Transaction header and journal entries |
 | `GET` | `/fx-rates?base=USD&quote=IDR` | FX rate lookup |
+
+### Account statements and point-in-time balances
+
+- `GET /accounts/{code}/balance` returns `balance` derived from immutable entries in the account's currency, plus the current `stored_balance`, `current_entry_balance`, `current_reconciled`, and `currency_mismatches` fields.
+- The optional `as_of` parameter is an inclusive RFC3339 filter on `entries.created_at` (recording time). It does not implement economic effective dates, value dates, or accounting periods.
+- `balance` excludes entries whose currency differs from the account currency. `currency_mismatches` counts those excluded entries at the requested cutoff. `stored_balance` and `current_entry_balance` always describe the current snapshot; `current_reconciled` compares the current stored and entry-derived balances and requires zero current currency mismatches.
+- `GET /accounts/{code}/statement` returns the same account read model followed by entries in descending entry-ID order and a `next_before` cursor. The existing `/entries` response shape is unchanged and now uses the same repeatable-read snapshot boundary.
+- Balance, statement, and account-entry reads use one repeatable-read, read-only transaction with a five-second statement timeout and a ten-second API timeout. Pagination uses descending entry IDs and an exclusive `before` cursor.
 
 Enqueue a command:
 

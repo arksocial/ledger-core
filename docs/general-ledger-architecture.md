@@ -2,6 +2,8 @@
 
 **Status:** Proposal for review. This document does not implement the target model.
 
+The detailed asset and generalized-journal expansion plan is in [asset-journal-migration.md](asset-journal-migration.md).
+
 ## 1. Purpose
 
 Define a jurisdiction-neutral, low-level ledger engine that can support banks, wallets, payment providers, exchanges, lending platforms, and other financial systems without hardcoding one institution's products or one jurisdiction's accounting rules.
@@ -18,7 +20,7 @@ The current implementation is a strong transactional ledger foundation, but its 
 - Holds support place and full release only (`migrations/0006_balance_semantics.sql`).
 - FX commands implement a specialized two-currency conversion, revaluation, clearing, and reversal path.
 - Transaction headers have creation time but no explicit economic effective date or accounting period.
-- The API does not return journal entries from `GET /transactions/{id}` (`src/api.rs`).
+- Transaction and account journal reads are available, but entry payloads still expose legacy currency and account fields rather than generalized asset identity (`src/api.rs`).
 
 These are architecture boundaries, not reasons to replace the durable execution foundation.
 

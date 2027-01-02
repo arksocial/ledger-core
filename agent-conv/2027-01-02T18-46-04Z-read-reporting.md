@@ -37,3 +37,9 @@
 ## Final response
 
 Implemented the focused read-only accounting-view subtask: account balance and statement endpoints, optional recording-time cutoffs, consistent repeatable-read snapshots, checked currency-aware aggregation, and keyset pagination while preserving the existing account-entry response shape. Added PostgreSQL and REST integration coverage, CI wiring, documentation, and this task record. Local compile, unit tests, Clippy, targeted formatting, Python syntax, and diff checks passed. PostgreSQL/RabbitMQ/REST e2e execution remains dependent on hosted CI. The change is on `vibe/read-reporting-6ba228`; no direct `main` push or merge has been performed.
+
+## Post-delivery update
+
+- [PR #58](https://github.com/arksocial/ledger-core/pull/58) was reviewed and merged at `2027-01-02T18:55:07Z` as merge commit `327c34bd5912ef13237ff5441da4a5d2ecba3bb6`.
+- Hosted CI run `53341832686` passed both Rust checks and the full PostgreSQL/RabbitMQ e2e job. Logs confirmed `account_reports_e2e_test=ok`, `rest_api_account_balance_statements=ok`, `rest_api_entry_pagination=ok`, and `rest_api_holds=ok`.
+- Final delivered result: the read-only accounting-view change is merged into `main`; no direct push to `main` was performed.

@@ -37,6 +37,18 @@ pub struct TrialBalanceTotals {
     pub balanced: bool,
 }
 
+fn parse_report_integer(value: String, field: &str) -> anyhow::Result<i64> {
+    value
+        .parse::<i64>()
+        .map_err(|err| anyhow::anyhow!("report {field} is outside the supported i64 range: {err}"))
+}
+
+fn checked_available_balance(ledger_balance: i64, held_balance: i64) -> anyhow::Result<i64> {
+    ledger_balance.checked_sub(held_balance).ok_or_else(|| {
+        anyhow::anyhow!("account available balance is outside the supported i64 range")
+    })
+}
+
 pub fn normalize_currency(value: &str) -> Option<String> {
     let currency = value.trim().to_ascii_uppercase();
     if currency.len() == 3 && currency.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -59,9 +71,9 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
             a.status,
             a.balance,
             a.held_balance,
-            COALESCE(SUM(e.amount), 0)::bigint AS entry_balance,
-            COALESCE(SUM(CASE WHEN e.amount < 0 THEN -e.amount ELSE 0 END), 0)::bigint AS debits,
-            COALESCE(SUM(CASE WHEN e.amount > 0 THEN e.amount ELSE 0 END), 0)::bigint AS credits,
+            COALESCE(SUM(e.amount), 0)::text AS entry_balance,
+            COALESCE(SUM(CASE WHEN e.amount < 0 THEN -(e.amount::numeric) ELSE 0 END), 0)::text AS debits,
+            COALESCE(SUM(CASE WHEN e.amount > 0 THEN e.amount ELSE 0 END), 0)::text AS credits,
             COUNT(e.id) AS entry_count
         FROM accounts a
         LEFT JOIN entries e ON e.account_id = a.id AND e.currency = $1
@@ -77,9 +89,9 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
     let total_row = sqlx::query(
         r#"
         SELECT
-            COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0)::bigint AS debits,
-            COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0)::bigint AS credits,
-            COALESCE(SUM(amount), 0)::bigint AS net,
+            COALESCE(SUM(CASE WHEN amount < 0 THEN -(amount::numeric) ELSE 0 END), 0)::text AS debits,
+            COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0)::text AS credits,
+            COALESCE(SUM(amount), 0)::text AS net,
             COUNT(*) AS entry_count
         FROM entries
         WHERE currency = $1
@@ -124,7 +136,11 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
     for row in account_rows {
         let ledger_balance: i64 = row.get("balance");
         let held_balance: i64 = row.get("held_balance");
-        let entry_balance: i64 = row.get("entry_balance");
+        let entry_balance =
+            parse_report_integer(row.get("entry_balance"), "account entry balance")?;
+        let debits = parse_report_integer(row.get("debits"), "account debits")?;
+        let credits = parse_report_integer(row.get("credits"), "account credits")?;
+        let available_balance = checked_available_balance(ledger_balance, held_balance)?;
         accounts.push(TrialBalanceAccount {
             account_id: row.get("id"),
             account_code: row.get("code"),
@@ -132,17 +148,17 @@ pub async fn trial_balance(pool: &PgPool, currency: &str) -> anyhow::Result<Tria
             ledger_balance,
             entry_balance,
             held_balance,
-            available_balance: ledger_balance - held_balance,
-            debits: row.get("debits"),
-            credits: row.get("credits"),
+            available_balance,
+            debits,
+            credits,
             entry_count: row.get("entry_count"),
             reconciled: ledger_balance == entry_balance,
         });
     }
 
-    let debits: i64 = total_row.get("debits");
-    let credits: i64 = total_row.get("credits");
-    let net: i64 = total_row.get("net");
+    let debits = parse_report_integer(total_row.get("debits"), "trial balance debits")?;
+    let credits = parse_report_integer(total_row.get("credits"), "trial balance credits")?;
+    let net = parse_report_integer(total_row.get("net"), "trial balance net")?;
     let currency_mismatches: i64 = mismatch_row.get("currency_mismatches");
     let hold_mismatches: i64 = hold_mismatch_row.get("hold_mismatches");
     let balanced = debits == credits && net == 0;
@@ -266,10 +282,7 @@ async fn entry_balance_tx(
     .bind(as_of)
     .fetch_one(&mut **tx)
     .await?;
-    let balance: String = row.get("balance");
-    let balance = balance.parse::<i64>().map_err(|err| {
-        anyhow::anyhow!("account balance exceeds the supported integer range: {err}")
-    })?;
+    let balance = parse_report_integer(row.get("balance"), "account balance")?;
     Ok(EntryBalance {
         balance,
         currency_mismatches: row.get("currency_mismatches"),
@@ -421,4 +434,39 @@ pub async fn account_statement(
         entries: page.entries,
         next_before: page.next_before,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_available_balance, parse_report_integer};
+
+    #[test]
+    fn report_integers_require_the_i64_range() {
+        assert_eq!(
+            parse_report_integer(i64::MAX.to_string(), "test total").unwrap(),
+            i64::MAX
+        );
+        assert_eq!(
+            parse_report_integer(i64::MIN.to_string(), "test total").unwrap(),
+            i64::MIN
+        );
+        let error = parse_report_integer("9223372036854775808".into(), "test total")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("test total"), "unexpected error: {error}");
+        assert!(
+            parse_report_integer("-9223372036854775809".into(), "test total").is_err(),
+            "below-range aggregate must fail"
+        );
+    }
+
+    #[test]
+    fn available_balance_uses_checked_subtraction() {
+        assert_eq!(checked_available_balance(400, 400).unwrap(), 0);
+        assert_eq!(checked_available_balance(i64::MAX, 0).unwrap(), i64::MAX);
+        assert!(
+            checked_available_balance(i64::MIN, 1).is_err(),
+            "available-balance underflow must fail"
+        );
+    }
 }

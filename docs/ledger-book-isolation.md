@@ -1,6 +1,17 @@
 # Ledger and book isolation design
 
-**Status:** Proposal for review. This document does not implement scoped schema, commands, API authorization, or multi-writer execution.
+**Status:** Proposal for review. Migration `0022_ledger_book_foundation.sql` implements only the expand-only ledger/book registry and reviewed scope mappings. Scoped idempotency activation, commands, API authorization, and multi-writer execution remain unimplemented.
+
+## Implementation status
+
+Migration `0022_ledger_book_foundation.sql` adds:
+
+- `ledgers` and `books` with stable identities, optional tenant/legal-entity references, lifecycle states, and identity guards;
+- `account_book_mappings`, `transaction_book_mappings`, and `hold_book_mappings` for reviewed scope relationships.
+
+The migration does not backfill existing rows, add `book_id` columns to existing ledger tables, change global uniqueness constraints, or activate scoped idempotency. Approved mappings require an active book and ledger plus reviewer/reason/timestamp metadata. Approved and rejected mappings are append-only; `needs_review` mappings can be completed without changing their natural identity. Later ledger or book retirement does not rewrite historical mappings.
+
+Scoped idempotency registries, legacy constraint contraction, command/API changes, tenant authorization, and multi-writer execution remain proposed.
 
 ## 1. Purpose
 

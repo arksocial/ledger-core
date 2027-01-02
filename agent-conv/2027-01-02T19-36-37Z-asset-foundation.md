@@ -39,3 +39,9 @@
 ## Final response
 
 Implemented the expand-only asset foundation with reviewed asset and legacy-mapping tables, active/approved mapping guards, append-only account/entry side mappings, focused PostgreSQL coverage, CI wiring, and accurate implementation-status documentation. Local compile, unit tests, Clippy, formatting, Markdown-link, and diff checks passed. The new migration and PostgreSQL integration binary remain subject to hosted CI. No posted history, command behavior, API behavior, or single-writer architecture was changed; policy-dependent generalized posting remains blocked. Delivery is through `vibe/asset-foundation-6ba228`; no direct `main` push or merge has been performed yet.
+
+## Post-delivery update
+
+- [PR #64](https://github.com/arksocial/ledger-core/pull/64) was reviewed and merged at `2027-01-02T19:38:42Z` as merge commit `d9eeb041be28a77ceb38ce3dabffcb78a4777936`.
+- Hosted CI run `53347589142` passed Rust checks and full PostgreSQL/RabbitMQ e2e. Logs confirmed `asset_foundation_e2e_test=ok`.
+- Final delivered result: the expand-only asset foundation is merged into `main`; no direct push to `main` was performed.

@@ -1,6 +1,18 @@
 # Asset and generalized journal migration specification
 
-**Status:** Proposal for review. This document does not implement a schema, command, or API change.
+**Status:** Proposal for review. Migration `0021_asset_foundation.sql` implements only the expand-only asset registry and side-mapping foundation. Generalized posting, compatibility activation, and policy-dependent behavior remain proposed.
+
+## Implementation status
+
+Migration `0021_asset_foundation.sql` adds:
+
+- `assets` for stable asset identity, versioned definitions, nullable review-time precision, and active/retired lifecycle guards;
+- `legacy_asset_mappings` for reviewed currency-to-asset relationships with `needs_review`, `approved`, and `rejected` states;
+- `account_asset_mappings` and `entry_asset_mappings` for active-asset side relationships without altering posted rows.
+
+The migration does not backfill legacy currencies, add asset columns to `accounts`, `entries`, or `transactions`, or change commands and APIs. Unreviewed assets cannot be activated without precision or used in mappings. Approved legacy mappings require an active asset at approval time. Legacy account and entry side mappings additionally require an approved mapping for the row's currency and are append-only; later asset retirement does not rewrite those historical relationships.
+
+These are schema primitives, not a complete asset approval workflow or operator API. Generalized journal writes, structured approval provenance, RBAC, and policy-dependent activation remain proposed.
 
 ## 1. Purpose and scope
 

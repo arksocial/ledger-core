@@ -26,7 +26,7 @@ It covers:
 - compatibility adapters for existing commands and read APIs; and
 - expand, verify, and contract migration gates that preserve posted history.
 
-Ledger/book/tenant isolation, temporal accounting periods, reservation lifecycle changes, scoped RBAC, and sharding are separate milestones. They must not be silently folded into this migration.
+Ledger/book/tenant isolation, temporal accounting periods, reservation lifecycle changes, and scoped RBAC are separate milestones. Multi-writer execution and sharding are excluded from the current plan. They must not be silently folded into this migration.
 
 ## 2. Confirmed current boundary
 
@@ -115,7 +115,7 @@ Existing FX commands remain compatibility wrappers until those decisions are mad
 | Existing account/transaction/statement reads | Resolve legacy fields through reviewed mappings | Preserve existing JSON field names and response shapes; add generalized fields only through a versioned API decision |
 | Command payload and idempotency | Bind the existing payload hash and command version | Legacy payload hashing and replay behavior must remain stable; new optional fields require an explicit schema-version rule |
 
-Adding an optional command field must not silently change the hash or replay interpretation of an existing payload. Legacy rows without a payload hash continue to use the current fail-closed/manual-review behavior unless a separately approved compatibility policy says otherwise.
+Adding an optional command field must not silently change the hash or replay interpretation of an existing payload. Legacy rows without a payload hash continue to use the current fail-closed/manual-review behavior unless a separately approved compatibility policy says otherwise. Generalized writes must initially preserve legacy/default-book scope; cross-book activation requires the scoped identity design.
 
 ## 6. Expand, verify, and contract migration
 

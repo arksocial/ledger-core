@@ -106,19 +106,13 @@ Existing FX correction registries, provenance records, legacy review tables, and
 5. Introduce ledger/book isolation with scoped identities and backfill.
 6. Introduce policy, temporal, constraint, and reservation lifecycle changes.
 7. Migrate FX onto generalized primitives while preserving existing behavior and history.
-8. Add domain events, operational tooling, and scalability work after measurement.
+8. Add operational tooling only when a confirmed requirement exists; performance, multi-writer, and sharding work are excluded from the current plan.
 
 Each schema change must include upgrade, verification, and rollback steps. Existing posted history must never be rewritten to make a migration appear successful.
 
 ## 9. Open policy decisions
 
-The following decisions require explicit product or accounting-policy input before the corresponding implementation:
-
-1. Should reversals or adjustments be allowed against frozen or closed accounts, and under what authorization, provenance, and period controls?
-2. Should legacy idempotency rows without payload hashes be backfilled, fail closed with review records, or retain a documented compatibility exception?
-3. Should FX conversion enforce a rate/amount relationship with explicit rounding and tolerance, or retain caller-supplied converted amounts?
-4. Should clearing accounts be server-controlled rather than selected through caller-provided prefixes?
-5. How should existing currencies receive reviewed asset-scale metadata during migration rather than guessed precision?
+The authoritative consolidated checklist is [accounting policy decisions](accounting-policy-decisions.md): D1 reversals, D2 FX validation and clearing, D3 asset precision, D4 accounting periods, D5 legacy scope and idempotency, and D6 actor, approval, and scoped authorization. Reversal replay semantics and partial-reversal schema requirements must also be addressed before lifecycle implementation.
 
 ## 10. Verification requirements
 

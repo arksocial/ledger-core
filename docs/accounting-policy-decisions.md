@@ -34,6 +34,8 @@ No default is implied by listing an option. Each decision must identify its owne
 4. **Lifecycle primitives:** implement approved partial reversals, adjustments, hold capture, partial release, expiration, and atomic reservation consumption with operation-sequence and failure-window tests.
 5. **Scoped RBAC and operator audit:** activate the approved permission matrix, bound approvals, and append-only audit records with cross-scope, self-approval, stale-approval, crash-recovery, and secret-redaction tests.
 
+The subtask breakdown and required per-PR verification flow are in the [implementation roadmap](implementation-roadmap.md).
+
 Each implementation PR must follow focused review → targeted tests rather than full local e2e → hosted CI where applicable → review and merge. Rollback must not delete or rewrite posted history or remove the only active uniqueness safeguard.
 
 ## Decision record format

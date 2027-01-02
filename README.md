@@ -353,6 +353,7 @@ Documentation-only changes do not require application tests. Do not interpret a 
 - [`docs/time-policy-provenance.md`](docs/time-policy-provenance.md) — proposed temporal, versioned-policy, accounting-period, and structured-provenance design; not implemented policy behavior.
 - [`docs/operations-rbac-audit.md`](docs/operations-rbac-audit.md) — proposed scoped RBAC, sensitive-action approvals, and append-only operator audit design; not implemented authorization.
 - [`docs/accounting-policy-decisions.md`](docs/accounting-policy-decisions.md) — consolidated accounting-policy decisions and activation gates; no policy is selected by this document.
+- [`docs/implementation-roadmap.md`](docs/implementation-roadmap.md) — subtask breakdown, policy gates, and required review/test/merge flow.
 - [`migrations/`](migrations) — versioned PostgreSQL schema and invariant migrations.
 - [`src/`](src) — engine, API, database, queue, outbox, reconciliation, and reporting implementation.
 - [`scripts/`](scripts) — local E2E, verification, and recovery utilities.

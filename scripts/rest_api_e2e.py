@@ -5,6 +5,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -140,6 +141,7 @@ ensure(
     {entry["account_code"] for entry in entries} == set(account_codes),
     f"wrong journal accounts: {entries}",
 )
+first_entry_at = entries[0]["created_at"]
 print("rest_api_transaction_entries=ok")
 
 second_transaction = {
@@ -153,11 +155,85 @@ second_transaction = {
         {"account_code": account_codes[1], "amount": 25},
     ],
 }
+time.sleep(0.02)
 status, body = request("POST", "/commands", second_transaction)
 ensure(status == 202, f"second transaction intake failed: {status} {body}")
 second_receipt = wait_for_command(body["command_id"])
 second_transaction_id = second_receipt.get("result", {}).get("posted", {}).get("transaction_id")
 ensure(second_transaction_id, f"missing second transaction: {second_receipt}")
+
+status, balance = request("GET", f"/accounts/{account_codes[0]}/balance")
+ensure(status == 200, f"account balance read failed: {status} {balance}")
+ensure(balance.get("balance") == -125, f"wrong current journal balance: {balance}")
+ensure(balance.get("stored_balance") == -125, f"wrong stored balance: {balance}")
+ensure(balance.get("current_entry_balance") == -125, f"wrong entry balance: {balance}")
+ensure(balance.get("current_reconciled") is True, f"account should reconcile: {balance}")
+ensure(balance.get("as_of") is None, f"current balance should not have as_of: {balance}")
+
+encoded_first_at = urllib.parse.quote(first_entry_at, safe="")
+status, historical_balance = request(
+    "GET", f"/accounts/{account_codes[0]}/balance?as_of={encoded_first_at}"
+)
+ensure(status == 200, f"historical balance read failed: {status} {historical_balance}")
+ensure(
+    historical_balance.get("balance") == -100,
+    f"wrong historical journal balance: {historical_balance}",
+)
+ensure(
+    historical_balance.get("stored_balance") == -125,
+    f"historical read changed stored balance: {historical_balance}",
+)
+ensure(
+    historical_balance.get("current_entry_balance") == -125,
+    f"historical read changed current entry balance: {historical_balance}",
+)
+
+status, statement = request("GET", f"/accounts/{account_codes[0]}/statement?limit=1")
+ensure(status == 200, f"account statement read failed: {status} {statement}")
+ensure(len(statement.get("entries", [])) == 1, f"wrong statement page: {statement}")
+ensure(
+    statement["entries"][0]["transaction_id"] == second_transaction_id,
+    f"statement did not return newest entry: {statement}",
+)
+statement_cursor = statement.get("next_before")
+ensure(statement_cursor is not None, f"statement should have a next page: {statement}")
+status, second_statement = request(
+    "GET",
+    f"/accounts/{account_codes[0]}/statement?limit=1&before={statement_cursor}",
+)
+ensure(status == 200, f"second statement page failed: {status} {second_statement}")
+ensure(
+    len(second_statement.get("entries", [])) == 1,
+    f"wrong second statement page: {second_statement}",
+)
+ensure(
+    second_statement["entries"][0]["transaction_id"] == transaction_id,
+    f"statement cursor returned wrong entry: {second_statement}",
+)
+ensure(second_statement.get("next_before") is None, f"unexpected third statement page")
+
+status, historical_statement = request(
+    "GET",
+    f"/accounts/{account_codes[0]}/statement?as_of={encoded_first_at}&limit=10",
+)
+ensure(status == 200, f"historical statement failed: {status} {historical_statement}")
+ensure(
+    historical_statement.get("balance") == -100,
+    f"wrong historical statement balance: {historical_statement}",
+)
+ensure(
+    len(historical_statement.get("entries", [])) == 1,
+    f"historical statement included later entries: {historical_statement}",
+)
+ensure(
+    historical_statement["entries"][0]["transaction_id"] == transaction_id,
+    f"historical statement returned wrong entry: {historical_statement}",
+)
+status, _ = request("GET", f"/accounts/{account_codes[0]}/balance?as_of=not-a-time")
+ensure(status == 400, f"invalid as_of returned {status}, expected 400")
+status, _ = request("GET", f"/accounts/{account_codes[0]}/statement?limit=0")
+ensure(status == 400, f"invalid statement limit returned {status}, expected 400")
+print("rest_api_account_balance_statements=ok")
 
 status, page = request("GET", f"/accounts/{account_codes[0]}/entries?limit=1")
 ensure(status == 200, f"account entries read failed: {status} {page}")

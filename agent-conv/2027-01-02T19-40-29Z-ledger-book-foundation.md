@@ -34,3 +34,9 @@
 ## Final response
 
 Implemented the expand-only ledger/book foundation with registry tables, reviewed account/transaction/hold scope mappings, active-parent and review-state guards, focused PostgreSQL coverage, CI wiring, and accurate implementation-status documentation. Local compile, unit tests, Clippy, formatting, Markdown-link, and diff checks passed. The new migration and PostgreSQL integration binary remain subject to hosted CI. Scoped idempotency activation, legacy constraint contraction, authorization, and policy-dependent behavior remain separate work; single-writer architecture is unchanged. Delivery is through `vibe/ledger-book-foundation-6ba228`; no direct `main` push or merge has been performed yet.
+
+## Post-delivery update
+
+- [PR #65](https://github.com/arksocial/ledger-core/pull/65) was reviewed and merged at `2027-01-02T19:42:47Z` as merge commit `cf9576aa13b92d3013691052ed6d770c7b974518`.
+- Hosted CI run `53348035929` passed Rust checks and full PostgreSQL/RabbitMQ e2e. Logs confirmed `ledger_book_foundation_e2e_test=ok`.
+- Final delivered result: the expand-only ledger/book foundation is merged into `main`; no direct push to `main` was performed.

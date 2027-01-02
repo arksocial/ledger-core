@@ -1,17 +1,18 @@
 # Ledger and book isolation design
 
-**Status:** Proposal for review. Migration `0022_ledger_book_foundation.sql` implements only the expand-only ledger/book registry and reviewed scope mappings. Scoped idempotency activation, commands, API authorization, and multi-writer execution remain unimplemented.
+**Status:** Proposal for review. Migrations `0022_ledger_book_foundation.sql` and `0023_scoped_idempotency_foundation.sql` implement only expand-only registry, scope-mapping, and scoped-idempotency foundations. Scoped command execution, legacy constraint contraction, API authorization, and multi-writer execution remain unimplemented.
 
 ## Implementation status
 
-Migration `0022_ledger_book_foundation.sql` adds:
+Migrations `0022_ledger_book_foundation.sql` and `0023_scoped_idempotency_foundation.sql` add:
 
 - `ledgers` and `books` with stable identities, optional tenant/legal-entity references, lifecycle states, and identity guards;
-- `account_book_mappings`, `transaction_book_mappings`, and `hold_book_mappings` for reviewed scope relationships.
+- `account_book_mappings`, `transaction_book_mappings`, and `hold_book_mappings` for reviewed scope relationships;
+- `transaction_idempotency_mappings` and `hold_idempotency_mappings` for reviewed scoped key/payload-hash relationships.
 
-The migration does not backfill existing rows, add `book_id` columns to existing ledger tables, change global uniqueness constraints, or activate scoped idempotency. Approved mappings require an active book and ledger plus reviewer/reason/timestamp metadata. Approved and rejected mappings are append-only; `needs_review` mappings can be completed without changing their natural identity. Later ledger or book retirement does not rewrite historical mappings.
+The migrations do not backfill existing rows, add `book_id` columns to existing ledger tables, change global uniqueness constraints, or activate scoped command execution. Approved mappings require an active book and ledger plus reviewer/reason/timestamp metadata. Approved and rejected mappings are append-only; `needs_review` mappings can be completed without changing their natural identity. Scoped idempotency mappings must match the original key and payload hash, require an approved payload hash for approval, and require an approved corresponding book mapping. Later ledger or book retirement does not rewrite historical mappings.
 
-Scoped idempotency registries, legacy constraint contraction, command/API changes, tenant authorization, and multi-writer execution remain proposed.
+Legacy global constraint contraction, scoped command execution, command/API changes, tenant authorization, and multi-writer execution remain proposed.
 
 ## 1. Purpose
 

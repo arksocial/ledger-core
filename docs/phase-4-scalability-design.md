@@ -2,6 +2,14 @@
 
 **Status:** Draft for review; design only, not approved for implementation
 
+## Current readiness assessment — 2027-01-02
+
+- The implemented execution model remains one fenced writer and one PostgreSQL ledger database. No sharded, multi-writer, or two-phase-commit implementation is present.
+- The latest application-code `main` CI run in this trajectory, run `53342546454` for merge commit `327c34bd5912ef13237ff5441da4a5d2ecba3bb6` (PR #58), passed. Documentation-only PRs #59–#62 did not trigger the current CI path filters.
+- Historical benchmark run `52959640739` is not a fresh measurement of current `main`. No fresh 20,000-transaction/10,000-account benchmark or multi-instance failover test has been run in this trajectory.
+- Before any scalability implementation, require the approved asset/journal and ledger/book designs, resolution of the documented accounting-policy gates, a fresh authorized benchmark on current code, multi-instance failover evidence, and explicit approval of the two-phase-commit/read-barrier/cutover/rollback design.
+- Until those gates pass, retain the current single-writer architecture. Do not infer production capacity or approve sharding from the historical benchmark.
+
 **Owner:** Scaling manager
 
 **Scope:** Horizontal scaling of the ledger engine while preserving its existing accounting and durability semantics

@@ -30,3 +30,9 @@
 ## Final response
 
 Added a detailed proposed operations, scoped-RBAC, sensitive-approval, and append-only operator-audit design with compatibility and verification gates. Updated documentation links and recorded PR #61's completed merge. No authentication, authorization, audit schema, command, or runtime behavior was changed in this subtask. Delivery is through `vibe/operations-rbac-design-6ba228`; no direct `main` push or merge has been performed for this design.
+
+## Post-delivery update
+
+- [PR #62](https://github.com/arksocial/ledger-core/pull/62) was reviewed and merged at `2027-01-02T19:00:22Z` as merge commit `ac332b1e9b20d8bb2d74ba1d5b639352d90ff8a9`.
+- The documentation-only PR had no hosted checks because the current CI path filters do not include these documentation paths. Local diff and Markdown-link checks passed before merge.
+- Final delivered result: the operations, scoped-RBAC, and operator-audit design is merged into `main`; no direct push to `main` was performed.

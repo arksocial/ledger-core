@@ -351,6 +351,7 @@ Documentation-only changes do not require application tests. Do not interpret a 
 - [`docs/asset-journal-migration.md`](docs/asset-journal-migration.md) — proposed asset identity, generalized journal, compatibility, and expand/contract migration plan; not implemented schema or behavior.
 - [`docs/ledger-book-isolation.md`](docs/ledger-book-isolation.md) — proposed ledger/book scope, scoped identity, idempotency, backfill, and compatibility design; not implemented authorization or schema.
 - [`docs/time-policy-provenance.md`](docs/time-policy-provenance.md) — proposed temporal, versioned-policy, accounting-period, and structured-provenance design; not implemented policy behavior.
+- [`docs/operations-rbac-audit.md`](docs/operations-rbac-audit.md) — proposed scoped RBAC, sensitive-action approvals, and append-only operator audit design; not implemented authorization.
 - [`migrations/`](migrations) — versioned PostgreSQL schema and invariant migrations.
 - [`src/`](src) — engine, API, database, queue, outbox, reconciliation, and reporting implementation.
 - [`scripts/`](scripts) — local E2E, verification, and recovery utilities.

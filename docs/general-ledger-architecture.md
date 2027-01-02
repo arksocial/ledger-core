@@ -2,7 +2,7 @@
 
 **Status:** Proposal for review. This document does not implement the target model.
 
-The detailed asset and generalized-journal expansion plan is in [asset-journal-migration.md](asset-journal-migration.md).
+The detailed asset and generalized-journal expansion plan is in [asset-journal-migration.md](asset-journal-migration.md). The companion ledger/book isolation design is in [ledger-book-isolation.md](ledger-book-isolation.md).
 
 ## 1. Purpose
 

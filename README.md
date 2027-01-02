@@ -349,7 +349,7 @@ Documentation-only changes do not require application tests. Do not interpret a 
 - [`docs/recovery-runbook.md`](docs/recovery-runbook.md) — local recovery drill and operational recovery notes.
 - [`docs/phase-4-scalability-design.md`](docs/phase-4-scalability-design.md) — proposed scalability direction and its approval gates; this is a design document, not a description of the current deployed architecture.
 - [`docs/asset-journal-migration.md`](docs/asset-journal-migration.md) — asset identity and generalized journal plan; migration `0021` adds the expand-only registry/mapping foundation, while generalized posting remains proposed.
-- [`docs/ledger-book-isolation.md`](docs/ledger-book-isolation.md) — proposed ledger/book scope, scoped identity, idempotency, backfill, and compatibility design; not implemented authorization or schema.
+- [`docs/ledger-book-isolation.md`](docs/ledger-book-isolation.md) — ledger/book scope and compatibility design; migration `0022` adds expand-only registry/review mappings, while scoped idempotency and authorization remain proposed.
 - [`docs/time-policy-provenance.md`](docs/time-policy-provenance.md) — proposed temporal, versioned-policy, accounting-period, and structured-provenance design; not implemented policy behavior.
 - [`docs/operations-rbac-audit.md`](docs/operations-rbac-audit.md) — proposed scoped RBAC, sensitive-action approvals, and append-only operator audit design; not implemented authorization.
 - [`migrations/`](migrations) — versioned PostgreSQL schema and invariant migrations.

@@ -100,6 +100,7 @@ jobs:
             trial_balance_e2e_test \
             account_reports_e2e_test \
             asset_foundation_e2e_test \
+            ledger_book_foundation_e2e_test \
             failsafe_e2e_test \
             domain_events_e2e_test \
             writer_fencing_e2e_test

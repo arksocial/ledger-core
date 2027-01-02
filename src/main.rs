@@ -54,12 +54,24 @@ async fn main() -> anyhow::Result<()> {
     };
     let intake_breaker = new_breaker();
     let relay_breaker = new_breaker();
+    let domain_event_relay_breaker = new_breaker();
     let consumer_breaker = new_breaker();
     let relay_config = config.clone();
     let relay_repo = repo.clone();
     let relay_task_breaker = relay_breaker.clone();
     tokio::spawn(async move {
         outbox::run_relay(relay_config, relay_repo, relay_task_breaker).await;
+    });
+    let domain_event_relay_config = config.clone();
+    let domain_event_relay_repo = repo.clone();
+    let domain_event_relay_task_breaker = domain_event_relay_breaker.clone();
+    tokio::spawn(async move {
+        outbox::run_domain_event_relay(
+            domain_event_relay_config,
+            domain_event_relay_repo,
+            domain_event_relay_task_breaker,
+        )
+        .await;
     });
     if config.reconciliation_enabled {
         let reconciliation_repo = repo.clone();
@@ -100,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
             metrics: Arc::clone(&operational_metrics),
             intake_breaker: intake_breaker.clone(),
             relay_breaker: relay_breaker.clone(),
+            domain_event_relay_breaker: domain_event_relay_breaker.clone(),
             consumer_breaker: consumer_breaker.clone(),
             intake_tx,
             amqp_url: config.amqp_url.clone(),

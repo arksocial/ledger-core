@@ -288,6 +288,7 @@ The complete set of example variables and defaults is maintained in [`.env.examp
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection string |
 | `AMQP_URL` | RabbitMQ connection string |
+| `LEDGER_EVENT_QUEUE` | Durable domain-event queue (default `ledger.events`) |
 | `API_ADDR` | Loopback HTTP bind address (default `127.0.0.1:8080`) |
 | `API_TOKEN` | Enables and authenticates the HTTP API when non-empty |
 | `AMQP_PREFETCH` | Consumer prefetch; default `1` preserves strict sequential processing |
@@ -299,6 +300,8 @@ The complete set of example variables and defaults is maintained in [`.env.examp
 | `RECONCILIATION_INTERVAL_MS` | Reconciliation interval |
 
 When `AMQP_PREFETCH` is greater than one, the consumer may batch consecutive regular `post_transaction` deliveries into one outer PostgreSQL transaction. Each command still has its own savepoint, receipt, idempotency check, and ordered result. This does not turn the engine into a multi-writer design.
+
+Database triggers atomically record account, transaction, hold, and account-status changes in `domain_events`. A separate relay publishes pending events to `LEDGER_EVENT_QUEUE` after broker confirmation using an envelope containing `event_id`, `event_type`, `aggregate_type`, `aggregate_id`, and `payload`. Event delivery is at least once, and event identity and payloads are immutable.
 
 ## Development and verification
 
@@ -319,7 +322,7 @@ make clippy
 make test
 ```
 
-The repository also includes dedicated end-to-end binaries for FX, FX revaluation legacy migration, reversals, balance semantics, observability/DLQ, trial balance, failsafe, outbox relay, idempotency, atomic journal behavior, consumer batching, writer fencing, and related recovery paths. Run the relevant binary with `cargo run --bin <binary_name>` after starting its required local dependencies. The REST API E2E test is:
+The repository also includes dedicated end-to-end binaries for FX, FX revaluation legacy migration, reversals, balance semantics, observability/DLQ, trial balance, failsafe, command and domain-event outbox relays, idempotency, atomic journal behavior, consumer batching, writer fencing, and related recovery paths. Run the relevant binary with `cargo run --bin <binary_name>` after starting its required local dependencies. The REST API E2E test is:
 
 ```bash
 python3 scripts/rest_api_e2e.py

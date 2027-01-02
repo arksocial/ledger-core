@@ -8,6 +8,7 @@ pub struct Config {
     pub amqp_url: String,
     pub queue_name: String,
     pub dlq_name: String,
+    pub event_queue_name: String,
     pub exchange_name: String,
     pub prefetch_count: u16,
     pub consumer_batch_timeout_ms: u64,
@@ -41,6 +42,8 @@ impl Config {
                 .unwrap_or_else(|_| "amqp://guest:guest@localhost:5672/%2f".to_string()),
             queue_name: env::var("LEDGER_QUEUE").unwrap_or_else(|_| "ledger.commands".to_string()),
             dlq_name: env::var("LEDGER_DLQ").unwrap_or_else(|_| "ledger.commands.dlq".to_string()),
+            event_queue_name: env::var("LEDGER_EVENT_QUEUE")
+                .unwrap_or_else(|_| "ledger.events".to_string()),
             exchange_name: env::var("LEDGER_EXCHANGE")
                 .unwrap_or_else(|_| "ledger.exchange".to_string()),
             prefetch_count: env::var("AMQP_PREFETCH")

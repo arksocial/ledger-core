@@ -123,6 +123,7 @@ pub struct AdminContext {
     pub metrics: Arc<OperationalMetrics>,
     pub intake_breaker: CircuitBreaker,
     pub relay_breaker: CircuitBreaker,
+    pub domain_event_relay_breaker: CircuitBreaker,
     pub consumer_breaker: CircuitBreaker,
     pub intake_tx: tokio::sync::mpsc::Sender<IntakeItem>,
     pub amqp_url: String,
@@ -395,8 +396,12 @@ async fn route(
         ("GET", "/health") => {
             let intake = admin_context.intake_breaker.snapshot();
             let relay = admin_context.relay_breaker.snapshot();
+            let domain_event_relay = admin_context.domain_event_relay_breaker.snapshot();
             let consumer = admin_context.consumer_breaker.snapshot();
-            let any_open = intake.state == "open" || relay.state == "open" || consumer.state == "open";
+            let any_open = intake.state == "open"
+                || relay.state == "open"
+                || domain_event_relay.state == "open"
+                || consumer.state == "open";
             let status = if repo.writer_paused().await? {
                 "paused"
             } else if any_open {
@@ -412,6 +417,7 @@ async fn route(
                     "circuit_breakers": {
                         "intake": intake,
                         "relay": relay,
+                        "domain_event_relay": domain_event_relay,
                         "consumer": consumer,
                     },
                 }),
@@ -450,6 +456,9 @@ async fn route(
                         "circuit_breakers": {
                             "intake": admin_context.intake_breaker.snapshot(),
                             "relay": admin_context.relay_breaker.snapshot(),
+                            "domain_event_relay": admin_context
+                                .domain_event_relay_breaker
+                                .snapshot(),
                             "consumer": admin_context.consumer_breaker.snapshot(),
                         },
                     },
@@ -493,6 +502,7 @@ async fn route(
                             repo.resume_writer("operator confirmed reconciliation").await?;
                             admin_context.intake_breaker.record_success();
                             admin_context.relay_breaker.record_success();
+                            admin_context.domain_event_relay_breaker.record_success();
                             admin_context.consumer_breaker.record_success();
                             Ok((200, serde_json::json!({ "status": "resumed" })))
                         }
@@ -1064,6 +1074,7 @@ mod tests {
             metrics: Arc::new(OperationalMetrics::default()),
             intake_breaker: CircuitBreaker::new(1, Duration::from_secs(1)),
             relay_breaker: CircuitBreaker::new(1, Duration::from_secs(1)),
+            domain_event_relay_breaker: CircuitBreaker::new(1, Duration::from_secs(1)),
             consumer_breaker: CircuitBreaker::new(1, Duration::from_secs(1)),
             intake_tx,
             amqp_url: String::new(),

@@ -529,5 +529,25 @@ pub async fn setup_topology(channel: &Channel, config: &Config) -> Result<(), la
         )
         .await?;
 
+    channel
+        .queue_declare(
+            &config.event_queue_name,
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    channel
+        .queue_bind(
+            &config.event_queue_name,
+            &config.exchange_name,
+            &config.event_queue_name,
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+
     Ok(())
 }

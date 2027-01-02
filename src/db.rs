@@ -33,6 +33,15 @@ pub struct OutboxRecord {
     pub payload: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct DomainEventRecord {
+    pub event_id: Uuid,
+    pub event_type: String,
+    pub aggregate_type: String,
+    pub aggregate_id: Uuid,
+    pub payload: String,
+}
+
 #[derive(Clone)]
 struct AccountState {
     id: Uuid,
@@ -956,6 +965,50 @@ impl LedgerRepository {
             "UPDATE command_outbox SET status = 'sent', sent_at = NOW() WHERE command_id = ANY($1)",
         )
         .bind(command_ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn pending_domain_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DomainEventRecord>, LedgerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT event_id, event_type, aggregate_type, aggregate_id, payload::text AS payload
+            FROM domain_events
+            WHERE status = 'pending'
+            ORDER BY created_at, event_id
+            LIMIT $1
+            "#,
+        )
+        .bind(limit.min(1_000) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DomainEventRecord {
+                event_id: row.get("event_id"),
+                event_type: row.get("event_type"),
+                aggregate_type: row.get("aggregate_type"),
+                aggregate_id: row.get("aggregate_id"),
+                payload: row.get("payload"),
+            })
+            .collect())
+    }
+
+    pub async fn mark_domain_events_sent_batch(
+        &self,
+        event_ids: &[Uuid],
+    ) -> Result<(), LedgerError> {
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE domain_events SET status = 'sent', sent_at = NOW() WHERE event_id = ANY($1) AND status = 'pending'",
+        )
+        .bind(event_ids)
         .execute(&self.pool)
         .await?;
         Ok(())

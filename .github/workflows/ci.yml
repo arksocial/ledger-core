@@ -99,6 +99,7 @@ jobs:
             idempotency_e2e_test \
             trial_balance_e2e_test \
             failsafe_e2e_test \
+            domain_events_e2e_test \
             writer_fencing_e2e_test
           do
             echo "=== ${test} ==="
@@ -109,6 +110,7 @@ jobs:
           set -euo pipefail
           cargo run --quiet --bin observability_e2e_test
           cargo run --quiet --bin outbox_relay_e2e_test
+          cargo run --quiet --bin domain_event_relay_e2e_test
       - name: Build ledger engine
         run: cargo build --bin ledger-core
       - name: Run engine-backed e2e tests

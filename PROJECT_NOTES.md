@@ -19,6 +19,7 @@ API -> PostgreSQL outbox -> Relay -> RabbitMQ -> Durable single-writer -> Postgr
 - Single and mixed-command deliveries execute one command per database transaction with receipt tracking. Regular-post batches retain per-command savepoints, receipts, idempotency checks, and ordered results inside the outer batch transaction.
 - The repository batch API remains available for benchmarks and direct callers. The durable consumer uses its bounded regular-post batch executor when batching is enabled.
 - The relay keeps sequential confirmed publishes and batches outbox status updates up to the existing fetch bound. A crash before the flush leaves rows pending for idempotent republishing; delivery remains at-least-once.
+- Database triggers write domain events in the same PostgreSQL transaction as account, transaction, hold, and account-status changes. A separately led domain-event relay publishes them to `LEDGER_EVENT_QUEUE` and marks them sent only after broker confirmation; event delivery is at-least-once.
 
 ## Supported Commands
 
@@ -141,6 +142,7 @@ Important variables:
 - `AMQP_URL`
 - `LEDGER_QUEUE`
 - `LEDGER_DLQ`
+- `LEDGER_EVENT_QUEUE` — durable domain-event queue, default `ledger.events`
 - `LEDGER_EXCHANGE`
 - `AMQP_PREFETCH` — RabbitMQ unacked-delivery bound and maximum consumer batch size (capped at `1000`)
 - `CONSUMER_BATCH_TIMEOUT_MS` — maximum time to collect additional regular-post deliveries for a consumer batch; default `10`
@@ -165,13 +167,13 @@ Important variables:
 - `src/commands.rs` — durable command envelopes, identity hashing, and outcome types
 - `src/db.rs` — PostgreSQL repository, leadership/fencing, transaction-scoped command execution, outbox, receipts, and retries
 - `src/queue.rs` — RabbitMQ topology, election loop, bounded consumer batching, reconnecting fenced writer, retry, and circuit-breaker flow
-- `src/outbox.rs` — confirmed transactional-outbox relay
+- `src/outbox.rs` — confirmed command and domain-event transactional-outbox relays
 - `src/resilience.rs` — circuit breakers; shared writer failsafe controls live in `src/db.rs` and `src/reconciliation.rs`
 - `src/reconciliation.rs` — scheduled drift checks and writer pause
 - `src/metrics.rs` — process-local operational counters and latency snapshots
 - `src/reports.rs` — read-only trial-balance and reconciliation reports
 - `src/error.rs` — ledger errors and permanent/transient classification
-- `migrations/` — ledger schema, report indexes, and durable command/outbox/retry tables
+- `migrations/` — ledger schema, report indexes, and durable command/outbox/retry/domain-event tables
 - `scripts/recovery_drill.sh` — confirmed loopback-only backup/restore drill
 - `docs/recovery-runbook.md` — recovery procedure and operator safeguards
 - `src/bin/` — benchmark binaries

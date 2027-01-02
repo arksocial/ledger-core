@@ -711,8 +711,110 @@ async fn route(
             }
             Ok((404, serde_json::json!({ "error": "command not found" })))
         }
+        ("GET", path) if path.starts_with("/accounts/") && path.ends_with("/entries") => {
+            let Some(code) =
+                path.get("/accounts/".len()..path.len().saturating_sub("/entries".len()))
+            else {
+                return Ok((400, serde_json::json!({ "error": "invalid account code" })));
+            };
+            if code.is_empty() {
+                return Ok((400, serde_json::json!({ "error": "invalid account code" })));
+            }
+            let limit = match query_param(query, "limit") {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(limit) if (1..=100).contains(&limit) => limit,
+                    _ => {
+                        return Ok((
+                            400,
+                            serde_json::json!({ "error": "limit must be between 1 and 100" }),
+                        ));
+                    }
+                },
+                None => 50,
+            };
+            let before = match query_param(query, "before") {
+                Some(value) => match value.parse::<i64>() {
+                    Ok(before) if before > 0 => Some(before),
+                    _ => {
+                        return Ok((
+                            400,
+                            serde_json::json!({ "error": "before must be a positive entry ID" }),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let account_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE code = $1)")
+                    .bind(code)
+                    .fetch_one(repo.pool())
+                    .await?;
+            if !account_exists {
+                return Ok((404, serde_json::json!({ "error": "account not found" })));
+            }
+            let rows = sqlx::query(
+                r#"
+                SELECT e.id, e.transaction_id, a.code AS account_code, e.currency,
+                       e.amount, e.balance_after, e.created_at
+                FROM entries e
+                JOIN accounts a ON a.id = e.account_id
+                WHERE a.code = $1
+                  AND ($2::bigint IS NULL OR e.id < $2)
+                ORDER BY e.id DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(code)
+            .bind(before)
+            .bind((limit + 1) as i64)
+            .fetch_all(repo.pool())
+            .await?;
+            let has_more = rows.len() > limit;
+            let rows: Vec<sqlx::postgres::PgRow> = rows.into_iter().take(limit).collect();
+            let next_before = if has_more {
+                rows.last().map(|row| {
+                    let id: i64 = row.get("id");
+                    id
+                })
+            } else {
+                None
+            };
+            let entries: Vec<serde_json::Value> = rows.iter().map(entry_json).collect();
+            Ok((
+                200,
+                serde_json::json!({ "entries": entries, "next_before": next_before }),
+            ))
+        }
+        ("GET", path) if path.starts_with("/holds/") => {
+            let id = match Uuid::parse_str(&path["/holds/".len()..]) {
+                Ok(id) => id,
+                Err(_) => {
+                    return Ok((400, serde_json::json!({ "error": "invalid hold id" })));
+                }
+            };
+            let row = sqlx::query(
+                r#"
+                SELECT f.id, a.code AS account_code, f.idempotency_key, f.amount,
+                       f.status, f.created_at, f.released_at
+                FROM fund_holds f
+                JOIN accounts a ON a.id = f.account_id
+                WHERE f.id = $1
+                "#,
+            )
+            .bind(id)
+            .fetch_optional(repo.pool())
+            .await?;
+            match row {
+                Some(row) => Ok((200, hold_json(&row))),
+                None => Ok((404, serde_json::json!({ "error": "hold not found" }))),
+            }
+        }
         ("GET", path) if path.starts_with("/accounts/") => {
             let code = &path["/accounts/".len()..];
+            let mut tx = repo.pool().begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await?;
             let row = sqlx::query(
                 r#"
                 SELECT id, code, currency, balance, held_balance, status, allow_negative, version, created_at
@@ -721,7 +823,7 @@ async fn route(
                 "#,
             )
             .bind(code)
-            .fetch_optional(repo.pool())
+            .fetch_optional(&mut *tx)
             .await?;
             match row {
                 Some(row) => {
@@ -735,6 +837,21 @@ async fn route(
                     let allow_negative: bool = row.get("allow_negative");
                     let version: i64 = row.get("version");
                     let created_at: DateTime<Utc> = row.get("created_at");
+                    let hold_rows = sqlx::query(
+                        r#"
+                        SELECT f.id, a.code AS account_code, f.idempotency_key, f.amount,
+                               f.status, f.created_at, f.released_at
+                        FROM fund_holds f
+                        JOIN accounts a ON a.id = f.account_id
+                        WHERE f.account_id = $1
+                        ORDER BY f.created_at, f.id
+                        "#,
+                    )
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let holds: Vec<serde_json::Value> = hold_rows.iter().map(hold_json).collect();
+                    tx.commit().await?;
                     Ok((
                         200,
                         serde_json::json!({
@@ -748,10 +865,14 @@ async fn route(
                             "allow_negative": allow_negative,
                             "version": version,
                             "created_at": created_at,
+                            "holds": holds,
                         }),
                     ))
                 }
-                None => Ok((404, serde_json::json!({ "error": "account not found" }))),
+                None => {
+                    tx.commit().await?;
+                    Ok((404, serde_json::json!({ "error": "account not found" })))
+                }
             }
         }
         ("GET", path) if path.starts_with("/transactions/") => {
@@ -764,6 +885,10 @@ async fn route(
                     ));
                 }
             };
+            let mut tx = repo.pool().begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await?;
             let row = sqlx::query(
                 r#"
                 SELECT id, idempotency_key, description, metadata, created_at
@@ -772,7 +897,7 @@ async fn route(
                 "#,
             )
             .bind(id)
-            .fetch_optional(repo.pool())
+            .fetch_optional(&mut *tx)
             .await?;
             match row {
                 Some(row) => {
@@ -781,6 +906,22 @@ async fn route(
                     let description: String = row.get("description");
                     let metadata: serde_json::Value = row.get("metadata");
                     let created_at: DateTime<Utc> = row.get("created_at");
+                    let entry_rows = sqlx::query(
+                        r#"
+                        SELECT e.id, e.transaction_id, a.code AS account_code, e.currency,
+                               e.amount, e.balance_after, e.created_at
+                        FROM entries e
+                        JOIN accounts a ON a.id = e.account_id
+                        WHERE e.transaction_id = $1
+                        ORDER BY e.id
+                        "#,
+                    )
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let entries: Vec<serde_json::Value> =
+                        entry_rows.iter().map(entry_json).collect();
+                    tx.commit().await?;
                     Ok((
                         200,
                         serde_json::json!({
@@ -789,14 +930,56 @@ async fn route(
                             "description": description,
                             "metadata": metadata,
                             "created_at": created_at,
+                            "entries": entries,
                         }),
                     ))
                 }
-                None => Ok((404, serde_json::json!({ "error": "transaction not found" }))),
+                None => {
+                    tx.commit().await?;
+                    Ok((404, serde_json::json!({ "error": "transaction not found" })))
+                }
             }
         }
         _ => Ok((404, serde_json::json!({ "error": "not found" }))),
     }
+}
+
+fn entry_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
+    let entry_id: i64 = row.get("id");
+    let transaction_id: Uuid = row.get("transaction_id");
+    let account_code: String = row.get("account_code");
+    let currency: String = row.get("currency");
+    let amount: i64 = row.get("amount");
+    let balance_after: i64 = row.get("balance_after");
+    let created_at: DateTime<Utc> = row.get("created_at");
+    serde_json::json!({
+        "id": entry_id,
+        "transaction_id": transaction_id,
+        "account_code": account_code,
+        "currency": currency,
+        "amount": amount,
+        "balance_after": balance_after,
+        "created_at": created_at,
+    })
+}
+
+fn hold_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
+    let hold_id: Uuid = row.get("id");
+    let account_code: String = row.get("account_code");
+    let idempotency_key: String = row.get("idempotency_key");
+    let amount: i64 = row.get("amount");
+    let status: String = row.get("status");
+    let created_at: DateTime<Utc> = row.get("created_at");
+    let released_at: Option<DateTime<Utc>> = row.get("released_at");
+    serde_json::json!({
+        "id": hold_id,
+        "account_code": account_code,
+        "idempotency_key": idempotency_key,
+        "amount": amount,
+        "status": status,
+        "created_at": created_at,
+        "released_at": released_at,
+    })
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {

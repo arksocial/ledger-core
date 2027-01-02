@@ -30,3 +30,9 @@
 ## Final response
 
 Added a detailed proposed ledger/book isolation design covering scoped identity, idempotency, locks/caches, aggregate propagation, compatibility, safe backfill and contraction, rollback, and verification. Updated the architecture guide and repository links, and recorded PR #59's completed merge. No schema, authorization, command, or runtime behavior was changed in this subtask. Delivery is through `vibe/ledger-book-design-6ba228`; no direct `main` push or merge has been performed for this design.
+
+## Post-delivery update
+
+- [PR #60](https://github.com/arksocial/ledger-core/pull/60) was reviewed and merged at `2027-01-02T18:58:02Z` as merge commit `f40eada9f221b185b93d38a8b17840491647c0dd`.
+- The documentation-only PR had no hosted checks because the current CI path filters do not include these documentation paths. Local diff and Markdown-link checks passed before merge.
+- Final delivered result: the ledger/book isolation design is merged into `main`; no direct push to `main` was performed.

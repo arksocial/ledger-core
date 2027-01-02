@@ -35,3 +35,9 @@
 ## Final response
 
 Implemented the expand-only scoped-idempotency foundation with transaction/hold registries, original key/hash validation, approved book-scope prerequisites, review-state guards, scoped unique indexes, focused PostgreSQL coverage, CI wiring, and accurate implementation-status documentation. Local compile, unit tests, Clippy, formatting, Markdown-link, and diff checks passed. The new migration and PostgreSQL integration binary remain subject to hosted CI. Legacy global constraint contraction, scoped command execution, authorization, and policy-dependent behavior remain separate work; single-writer architecture is unchanged. Delivery is through `vibe/scoped-idempotency-foundation-6ba228`; no direct `main` push or merge has been performed yet.
+
+## Post-delivery update
+
+- [PR #66](https://github.com/arksocial/ledger-core/pull/66) was reviewed and merged at `2027-01-02T19:46:17Z` as merge commit `b95f36d76479c72fc8df4a5600f45b81fe06b682`.
+- Hosted CI run `53348461488` passed Rust checks and full PostgreSQL/RabbitMQ e2e. Logs confirmed `scoped_idempotency_foundation_e2e_test=ok`.
+- Final delivered result: the expand-only scoped-idempotency foundation is merged into `main`; no direct push to `main` was performed.
